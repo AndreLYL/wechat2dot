@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from wechat2dot.config import Config
-from wechat2dot.dot.client import Binding, DotProtocolError
+from wechat2dot.dot.client import PAGE_LIMIT, Binding, DotProtocolError
 from wechat2dot.dot.http import NetworkError, Response
 from wechat2dot.keepalive import Keepalive
 from wechat2dot.sync.cards import approval_view, update_cards
@@ -224,7 +224,14 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await self.reader.read()
         self.assertFalse(await self.out.tick())
         item["status"] = "completed"
-        await self.stable()
+        await self.reader.read()
+        self.assertFalse(await self.out.tick())
+        self.now += 0.5
+        await self.reader.read()
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 3})
+        self.now += 0.5
+        await self.reader.read()
         while await self.out.tick():
             pass
         await self.reader.read(full=True)
@@ -234,6 +241,81 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             [p["attachment"]["name"] for p in self.wx.calls if "attachment" in p],
             [name + ".png" for name in names],
         )
+
+    async def test_replacing_a_late_file_restarts_stabilization(self):
+        item = self.add("replacement", "Caption", status="completed")
+        await self.stable()
+        self.assertTrue(await self.out.tick())
+        self.room.download_file = AsyncMock(
+            return_value=(b"final", "final.png", "image/png")
+        )
+
+        item["content"]["attachments"] = [{"type": "file", "file_id": "transient"}]
+        await self.reader.read()
+        self.assertFalse(await self.out.tick())
+
+        self.now += 2
+        item["content"]["attachments"] = [{"type": "file", "file_id": "final"}]
+        await self.reader.read()
+        self.assertFalse(await self.out.tick())
+        self.now += 1
+        await self.reader.read()
+        self.assertTrue(await self.out.tick())
+        self.assertFalse(await self.out.tick())
+        self.room.download_file.assert_awaited_once_with(B.room_id, "final", B.account_id)
+        self.assertEqual(len(self.wx.calls), 2)
+        self.assertEqual(self.wx.calls[0]["text"], "Caption")
+        self.assertEqual(self.wx.calls[1]["attachment"]["data"], b"final")
+
+    async def test_interrupting_a_late_file_discards_its_observation(self):
+        attachment = {"type": "file", "file_id": "late"}
+        for reason, status, attachments in (
+            ("removed", "completed", []),
+            ("generating", "generating", [attachment]),
+        ):
+            with self.subTest(reason=reason):
+                self.wx.calls.clear()
+                item = self.add(reason, "Caption", status="completed")
+                await self.stable()
+                self.assertTrue(await self.out.tick())
+                item["content"]["attachments"] = [attachment]
+                await self.reader.read()
+                self.assertFalse(await self.out.tick())
+
+                self.now += 2
+                item["status"] = status
+                item["content"]["attachments"] = attachments
+                await self.reader.read()
+                self.assertFalse(await self.out.tick())
+
+                item["status"] = "completed"
+                item["content"]["attachments"] = [attachment]
+                await self.reader.read()
+                self.assertFalse(await self.out.tick())
+                self.now += 1
+                await self.reader.read()
+                self.assertTrue(await self.out.tick())
+                self.assertFalse(await self.out.tick())
+                self.assertEqual(len(self.wx.calls), 2)
+
+    async def test_late_file_on_an_older_page_is_confirmed_after_restart(self):
+        item = self.add("older-reply", "Caption", status="completed")
+        await self.stable()
+        self.assertTrue(await self.out.tick())
+        for i in range(PAGE_LIMIT):
+            self.add(f"owner-{i}", "Newer message")["account_user_id"] = "owner"
+
+        item["content"]["attachments"] = [{"type": "file", "file_id": "late"}]
+        await self.reader.read(full=True)
+        self.assertFalse(await self.out.tick())
+
+        self.s.close()
+        self.open()
+        self.now += 1
+        await self.reader.read()
+        self.assertTrue(await self.out.tick())
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["attachment"]["data"], b"test bytes")
 
     async def test_legacy_accepted_album_is_not_replayed_on_edit(self):
         item = self.add("legacy-album", "Previously forwarded")

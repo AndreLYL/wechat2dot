@@ -18,7 +18,7 @@ from wechat2dot.dot.client import (
 from .cards import approval_view, linked_tasks
 from .layout_blocks import layout_blocks
 from .layout_split import split_layout
-from .store import digest, packed
+from .store import CONTENT_STABILITY_SECONDS, digest, packed
 
 
 _CODEX_THREAD = r"codex://threads/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -112,6 +112,8 @@ class RoomReader:
                 "SELECT id FROM native_seen WHERE state IN ('streaming','observing')"
             )
         }
+        late_pending = {r[0] for r in s.db.execute("SELECT source FROM native_late_files_pending")}
+        pending.update(late_pending)
         before = None
         fetched = {}
         link_time = None
@@ -181,7 +183,12 @@ class RoomReader:
                         if not item.get("deleted_at"):
                             s.remember_incoming_reference(item["request_id"], item["id"])
                     if sender_of(item) in b.dot_members and not item.get("deleted_at"):
-                        self.observe(item, stamp, now)
+                        mid = item["id"]
+                        self.observe(item, stamp, now, late_pending=mid in late_pending)
+                        late_pending.discard(mid)
+                # Pagination covers the candidate sources, or reaches the room baseline.
+                for mid in late_pending:
+                    s.clear_late_file_candidate(mid)
             if full and baseline is not None:
                 # A full sweep can positively establish that an unfinished item disappeared.
                 for pending in s.db.execute(
@@ -199,7 +206,7 @@ class RoomReader:
             s.put("dot_ok", now)
         return len(items)
 
-    def observe(self, item, stamp, now):
+    def observe(self, item, stamp, now, *, late_pending=False):
         s, mid = self.s, item["id"]
         text, files = message_text(item), attachments_of(item)
         approval = item["content"].get("elicitation")
@@ -215,9 +222,15 @@ class RoomReader:
         version = digest(packed([text, files, tasks]))
         row = s.db.execute("SELECT * FROM native_seen WHERE id=?", (mid,)).fetchone()
         if row and row["state"] == "frozen":
-            if row["digest"] != version and not in_progress(item):
-                if files:
-                    s.enqueue_late_files(mid, stamp, files)
+            if in_progress(item):
+                if late_pending:
+                    s.clear_late_file_candidate(mid)
+                return
+            changed = row["digest"] != version
+            if late_pending or (changed and files):
+                if s.observe_late_files(mid, stamp, files, now):
+                    return
+            if changed:
                 s.event("changed_after_freeze", mid)
                 s.db.execute(
                     "UPDATE native_seen SET digest=? WHERE id=?", (version, mid)
@@ -236,7 +249,7 @@ class RoomReader:
                 (version, now, state, mid),
             )
             return
-        if now - row["observed"] < 1:
+        if now - row["observed"] < CONTENT_STABILITY_SECONDS:
             return
         if not text and not files and not tasks:
             if now - row["first_seen"] < 120:

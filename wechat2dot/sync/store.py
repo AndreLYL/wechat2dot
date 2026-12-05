@@ -17,6 +17,9 @@ from wechat_dot_bridge.store import Store
 from wechat2dot.dot.client import DotError, ident
 
 
+CONTENT_STABILITY_SECONDS = 1
+
+
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -71,6 +74,9 @@ class NativeStore(Store):
             CREATE TABLE IF NOT EXISTS native_out_files(
                 source TEXT PRIMARY KEY REFERENCES native_seen(id) ON DELETE CASCADE,
                 file_keys TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS native_late_files_pending(
+                source TEXT PRIMARY KEY REFERENCES native_out_files(source) ON DELETE CASCADE,
+                digest TEXT NOT NULL, observed REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS native_in(
                 mid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
                 attempts INTEGER DEFAULT 0,retry REAL DEFAULT 0);
@@ -207,30 +213,53 @@ class NativeStore(Store):
             "INSERT INTO native_out_files(source,file_keys) VALUES(?,?)", (source, packed(keys))
         )
 
-    def enqueue_late_files(self, source, stamp, files):
+    def clear_late_file_candidate(self, source):
+        self.db.execute("DELETE FROM native_late_files_pending WHERE source=?", (source,))
+
+    def observe_late_files(self, source, stamp, files, now):
+        """Queue newly observed files once stable. Return whether confirmation is pending."""
         record = self.db.execute(
-            "SELECT file_keys FROM native_out_files WHERE source=?", (source,)
+            """SELECT f.file_keys,p.digest,p.observed FROM native_out_files f
+               LEFT JOIN native_late_files_pending p USING(source) WHERE f.source=?""",
+            (source,),
         ).fetchone()
         if record is None:
             # Older frozen replies no longer have file IDs for accepted parts.
-            return
+            return False
         known = set(json.loads(record["file_keys"]))
-        new_files = []
+        new_files = {}
         for file in files:
             key = digest(file["file_id"])
             if key not in known:
-                new_files.append(file)
-                known.add(key)
-        if new_files:
-            first_part = self.db.execute(
-                "SELECT coalesce(max(part),-1)+1 FROM native_out WHERE source=?", (source,)
-            ).fetchone()[0]
-            for part, file in enumerate(new_files, first_part):
-                self.enqueue(source, part, stamp, "file", file)
+                new_files.setdefault(key, file)
+        if not new_files:
+            if record["digest"] is not None:
+                self.clear_late_file_candidate(source)
+            return False
+
+        # Only the novel file IDs and their order determine whether this revision is stable.
+        version = digest(packed(list(new_files)))
+        if version != record["digest"]:
             self.db.execute(
-                "UPDATE native_out_files SET file_keys=? WHERE source=?",
-                (packed(sorted(known)), source),
+                """INSERT INTO native_late_files_pending(source,digest,observed) VALUES(?,?,?)
+                   ON CONFLICT(source) DO UPDATE SET digest=excluded.digest,observed=excluded.observed""",
+                (source, version, now),
             )
+            return True
+        if now - record["observed"] < CONTENT_STABILITY_SECONDS:
+            return True
+
+        first_part = self.db.execute(
+            "SELECT coalesce(max(part),-1)+1 FROM native_out WHERE source=?", (source,)
+        ).fetchone()[0]
+        for part, file in enumerate(new_files.values(), first_part):
+            self.enqueue(source, part, stamp, "file", file)
+        self.db.execute(
+            "UPDATE native_out_files SET file_keys=? WHERE source=?",
+            (packed(sorted(known.union(new_files))), source),
+        )
+        self.clear_late_file_candidate(source)
+        return False
 
     def _record_compact_quotes(self, message_id, quotes):
         binding = self._binding()
