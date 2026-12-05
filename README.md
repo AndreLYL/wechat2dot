@@ -12,7 +12,7 @@
 
 ## 第一次使用
 
-**2.0.0a2 是预发布版。** macOS / Linux 可从终端直接安装：
+**2.0.0a3 是预发布版。** macOS / Linux 可从终端直接安装：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AndreLYL/wechat2dot/main/install.sh | sh
