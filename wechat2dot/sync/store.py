@@ -71,6 +71,7 @@ class NativeStore(Store):
                 kind TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
                 attempts INTEGER NOT NULL DEFAULT 0, retry REAL NOT NULL DEFAULT 0, priority INTEGER DEFAULT 1);
             CREATE INDEX IF NOT EXISTS native_dispatch ON native_out(state,priority,stamp,source,part);
+            CREATE INDEX IF NOT EXISTS native_archived_source ON native_out(source) WHERE state='archived';
             CREATE TABLE IF NOT EXISTS native_out_files(
                 source TEXT PRIMARY KEY REFERENCES native_seen(id) ON DELETE CASCADE,
                 file_keys TEXT NOT NULL);
@@ -197,10 +198,18 @@ class NativeStore(Store):
 
     def enqueue(self, source, part, stamp, kind, body, priority=1):
         key = "n_" + digest(source + ":" + str(part))
+        cutoff = self.get("archive_before") if priority == 1 else None
+        archived = cutoff is not None and (
+            stamp < cutoff
+            or self.db.execute(
+                "SELECT 1 FROM native_out WHERE source=? AND state='archived' LIMIT 1", (source,)
+            ).fetchone() is not None
+        )
         self.db.execute(
-            """INSERT OR IGNORE INTO native_out(id,source,part,stamp,kind,body,priority)
-                        VALUES(?,?,?,?,?,?,?)""",
-            (key, source, part, stamp, kind, packed(body), priority),
+            """INSERT OR IGNORE INTO native_out(id,source,part,stamp,kind,body,priority,state)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+            (key, source, part, stamp, kind, "null" if archived else packed(body),
+             priority, "archived" if archived else "queued"),
         )
         return key
 

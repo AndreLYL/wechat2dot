@@ -95,7 +95,9 @@ async def service_loop(root, config, s, stack):
     health = {"wx": time.monotonic(), "dot": time.monotonic()}
     reader = RoomReader(s, dot, b)
     inbox = Incoming(s, dot, b, config.window)
-    out = Outgoing(s, dot, b, config.window, config.retention)
+    out = Outgoing(
+        s, dot, b, config.window, config.retention, backlog_policy=config.backlog_policy
+    )
     keep = Keepalive(s, config)
 
     def connection():

@@ -53,6 +53,15 @@ class Operators(unittest.TestCase):
         )
         self.assertIsNotNone(task.find(".//s:RestartOnFailure", ns))
 
+    def test_backlog_policy_roundtrip_and_default_compatibility(self):
+        Config().save(self.root)
+        self.assertNotIn("backlog_policy", (self.root / "config.toml").read_text())
+        self.assertEqual(Config.load(self.root).backlog_policy, "replay")
+        Config(backlog_policy="archive").save(self.root)
+        self.assertEqual(Config.load(self.root).backlog_policy, "archive")
+        with self.assertRaises(ValueError):
+            Config(backlog_policy="unknown").save(self.root)
+
     def test_offline_migration_keeps_ids_and_never_steals_worker_lock(self):
         source = private_directory(self.base / "old")
         state = private_directory(source / "state")

@@ -12,6 +12,7 @@ def render(status):
         f"微信 ⇄ DOT：{health}\n"
         f"距最近微信来信：{context}\n"
         f"待发：{out.get('queued', 0)}，等待新来信：{out.get('waiting_context', 0)}，"
+        f"已归档分段：{out.get('archived', 0)}，"
         f"待核对：{out.get('uncertain', 0) + inbox.get('uncertain', 0)}，"
         f"失败：{out.get('failed', 0) + inbox.get('failed', 0)}"
     )

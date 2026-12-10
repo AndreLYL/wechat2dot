@@ -14,12 +14,20 @@ DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现�
 
 微信传往 DOT 的附件默认最多 20 MiB。可在 `config.toml` 将 `inbound_file_mib` 设置为 1 至 64。普通文件可用更高上限，图片、视频和语音仍受 20 MiB 或更低配置值限制。微信和 DOT 服务也可能有自己的上限。回滚到不支持此选项的版本前，先从 `config.toml` 去掉显式设置的 `inbound_file_mib`。
 
+## 微信恢复后的积压处理
+
+默认会先发摘要，再按顺序补发保留期内的积压。希望把恢复后的微信发送机会留给新回复时，在原生桥的私有 `config.toml` 中设置 `backlog_policy = "archive"`，然后运行 `wechat2dot service stop` 和 `wechat2dot service start` 使设置生效。
+
+当桥接已检测到微信发送窗口关闭，收到新的有效来信后，积压的普通 DOT 回复及附件会归档，微信直接接收新回复。旧内容可在 DOT 主对话中查看。`wechat2dot status` 和微信的 `/status` 显示累计归档的分段数，一条长回复或一组附件可能占多个分段。已发送的分段保留原回执，发送结果不明的分段仍列在待核对中。微信限流时，新回复也要等冷却结束。
+
+移除该配置或设为 `"replay"` 后重启，后续窗口恢复时会按默认规则补发。已归档的内容继续留在 DOT。回滚至 a3 或更早版本前，请先移除 `backlog_policy` 配置项。
+
 ## 排错
 
 | 现象 | 怎么确认或恢复 |
 | --- | --- |
 | 主对话里有回复，微信里没有 | 运行 `wechat2dot status --json`，核对 `last_dot_read`、`last_weixin_poll`、`outbox` 及历史。用 `wechat2dot doctor --live` 检查域名解析及对已绑定房间的一次实际读取。 |
-| `waiting_context` | 在本人微信发一句话或 `/ping`。窗口默认约 24 小时，平台可能提前拒绝。先发积压摘要，再按顺序补发，默认保留 7 天。 |
+| `waiting_context` | 在本人微信发一句话或 `/ping`。窗口默认约 24 小时，平台可能提前拒绝。默认补发最近 7 天内的积压。 |
 | 微信限流 | 桥接尊重发送冷却。`ret=-2` 同时结合最近来信年龄诊断，年龄超过 1 小时会等待新上下文。JSON 中 `last_send` 可核对业务码和年龄。 |
 | DOT 要求重新登录 | 运行 `wechat2dot login`，使用原账号。 |
 | 微信登录失效 | 执行 `wechat2dot service stop`、`wechat2dot login --weixin`、`wechat2dot service start`，再从已绑定会话发送 `/status`。扫码身份须与原绑定一致。 |
