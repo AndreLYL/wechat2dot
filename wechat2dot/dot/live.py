@@ -22,6 +22,8 @@ TOPIC = "calpico-chatgpt-messaging"
 ROOM_EVENTS = frozenset(
     {
         "calpico-message-add",
+        "calpico-message-task-associated",
+        "calpico-is-responding-heartbeat",
         "calpico-message-update",
         "calpico-room-update",
         "calpico-room-metadata-update",
@@ -57,6 +59,7 @@ class DotLive:
             on_resync,
             validate,
         )
+        self.on_signal = None
         self.connected = False
         self.offset: str | None = None
         self._attempts = 0
@@ -127,7 +130,10 @@ class DotLive:
         room = payload.get("room") if kind == "calpico-room-update" else None
         room_id = room.get("id") if isinstance(room, dict) else payload.get("room_id")
         if isinstance(room_id, str):
-            self.on_event(room_id, kind)
+            if self.on_signal:
+                self.on_signal(room_id, kind, payload)
+            if kind != "calpico-is-responding-heartbeat":
+                self.on_event(room_id, kind)
 
     async def run(self) -> None:
         import aiohttp

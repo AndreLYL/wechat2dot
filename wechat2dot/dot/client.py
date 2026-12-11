@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import datetime
+import math
 import re
+import statistics
+import time
+from collections import deque
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
 
 from .auth import AuthRequired
@@ -115,7 +120,7 @@ def attachments_of(item: dict) -> list[dict]:
         file_id = att.get("file_id") or file.get("id")
         if isinstance(file_id, str) and file_id:
             name = file.get("name") or att.get("name") or "attachment"
-            mime = file.get("mime_type")
+            mime = file.get("mime_type") or att.get("mime_type")
             out.append(
                 {
                     "file_id": file_id,
@@ -126,7 +131,7 @@ def attachments_of(item: dict) -> list[dict]:
     return out
 
 
-IN_PROGRESS_STATUSES = frozenset({"in_progress", "streaming", "pending", "generating"})
+IN_PROGRESS_STATUSES = frozenset({"in_progress", "streaming", "observing", "pending", "generating"})
 
 
 def sender_of(item: dict) -> str | None:
@@ -144,7 +149,11 @@ def timestamp_of(item: dict, key: str = "created_at") -> float | None:
     if isinstance(stamp, bool):
         return None
     if isinstance(stamp, (int, float)):
-        return float(stamp) / 1000 if stamp > 1e11 else float(stamp)
+        try:
+            seconds = float(stamp) / 1000 if stamp > 1e11 else float(stamp)
+            return seconds if math.isfinite(seconds) else None
+        except OverflowError:
+            return None
     if isinstance(stamp, str):
         try:
             parsed = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
@@ -173,6 +182,23 @@ class DotClient:
     def __init__(self, http, auth, *, max_upload_bytes=MAX_FILE_BYTES):
         self.http, self.auth = http, auth
         self.max_upload_bytes = max_upload_bytes
+        self.clock_samples = deque(maxlen=10)
+
+    @property
+    def clock_offset(self):
+        return statistics.median(self.clock_samples) if self.clock_samples else None
+
+    def _sample_clock(self, response, received_at):
+        # HTTP Date has whole-second resolution. Sampling at response receipt
+        # errs toward waiting longer before treating a new message as settled.
+        raw = next((v for k, v in response.headers.items() if k.lower() == "date"), None)
+        if raw:
+            try:
+                server = parsedate_to_datetime(raw)
+                if server.tzinfo:
+                    self.clock_samples.append(server.timestamp() - received_at)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
 
     async def _call(
         self,
@@ -212,6 +238,8 @@ class DotClient:
                 timeout=timeout,
                 **extra,
             )
+            if origin == BASE:
+                self._sample_clock(resp, time.time())
             if resp.status != 401 or not retry_401:
                 return resp
             fresh = None if refreshed else await self.auth.refreshed_access(access)

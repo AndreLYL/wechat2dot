@@ -92,7 +92,10 @@ jobs:
       - run: docker run --rm --network none wechat2dot:ci demo
       - name: Named-volume setup without credentials
         run: |
-          docker run --rm --network none wechat2dot:ci status --json
+          status_code=0
+          docker run --rm --network none wechat2dot:ci status --json > "$RUNNER_TEMP/fresh-status.json" || status_code=$?
+          test "$status_code" -eq 2
+          jq -e '.healthy == false and .issues == ["setup_required"]' "$RUNNER_TEMP/fresh-status.json"
           docker compose -f compose.official.yaml config --quiet
           docker volume create wechat2dot-ci
           docker run --rm --network none -v wechat2dot-ci:/data wechat2dot:ci init --directory /data

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tomllib
 
+from . import DEFAULT_CHANNEL_VERSION
 from .platform import check_private_path, private_directory, safe_open, sync_directory
 
 DEFAULT_INBOUND_FILE_MIB = 20
@@ -49,6 +50,13 @@ class Config:
     inbound_file_mib: int = DEFAULT_INBOUND_FILE_MIB
     backlog_policy: str = "replay"
 
+    typing: bool = True
+    inline_images: bool = False
+    stream_blocks: bool = False
+    reply_window_seconds: int = 600
+    push_budget: int | None = None
+    channel_version: str = DEFAULT_CHANNEL_VERSION
+
     @property
     def inbound_file_bytes(self) -> int:
         return self.inbound_file_mib * 1024 * 1024
@@ -61,16 +69,51 @@ class Config:
             or self.credentials not in ("file", "keyring")
         ):
             raise ValueError("invalid_config")
-        if any(type(x) is not int or x <= 0 for x in (self.window, self.retention)):
+        if any(
+            type(x) is not int or x <= 0
+            for x in (self.window, self.retention, self.reply_window_seconds)
+        ):
             raise ValueError("invalid_window")
-        if type(self.inbound_file_mib) is not int or not 1 <= self.inbound_file_mib <= 64:
+        if (
+            type(self.inbound_file_mib) is not int
+            or not 1 <= self.inbound_file_mib <= 64
+        ):
             raise ValueError("invalid_inbound_file_mib")
-        if any(type(v) is not bool for v in (self.auto_ping, self.caffeinate)):
+        if self.push_budget is not None and (type(self.push_budget) is not int or self.push_budget < 0):
+            raise ValueError("invalid_push_budget")
+        import re
+
+        if not isinstance(self.channel_version, str) or not re.fullmatch(
+            r"[A-Za-z0-9./+-]{1,128}", self.channel_version
+        ):
+            raise ValueError("invalid_channel_version")
+        if any(
+            type(v) is not bool
+            for v in (
+                self.auto_ping,
+                self.caffeinate,
+                self.typing,
+                self.inline_images,
+                self.stream_blocks,
+            )
+        ):
             raise ValueError("invalid_config")
         if any(
             not isinstance(v, str)
             for k, v in asdict(self).items()
-            if k not in ("window", "retention", "auto_ping", "caffeinate", "inbound_file_mib")
+            if k
+            not in (
+                "window",
+                "retention",
+                "auto_ping",
+                "caffeinate",
+                "inbound_file_mib",
+                "typing",
+                "inline_images",
+                "stream_blocks",
+                "reply_window_seconds",
+                "push_budget",
+            )
         ):
             raise ValueError("invalid_config")
         return self
@@ -83,6 +126,17 @@ class Config:
             del settings["inbound_file_mib"]
         if self.backlog_policy == "replay":
             del settings["backlog_policy"]
+        defaults = Config()
+        for option in (
+            "typing",
+            "inline_images",
+            "stream_blocks",
+            "reply_window_seconds",
+            "push_budget",
+            "channel_version",
+        ):
+            if settings[option] == getattr(defaults, option):
+                del settings[option]
         atomic_file(
             root / "config.toml",
             "".join(

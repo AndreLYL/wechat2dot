@@ -129,7 +129,10 @@ class MediaTests(unittest.TestCase):
 
         def api(binding, path, body, timeout, **kwargs):
             posts.append((path, body))
-            return {"upload_param": "fixture-upload"} if path.endswith("getuploadurl") else {}
+            if path.endswith("getuploadurl"):
+                return {"upload_param": "fixture-upload"}
+            self.assertEqual(path, "/ilink/bot/sendmessage")
+            return {"message_id": str(3000 + len(posts))}
 
         client._post = api
         uploads = []

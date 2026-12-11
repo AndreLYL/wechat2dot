@@ -514,27 +514,40 @@ def request(hostname, addresses, method, target, body, headers, *, timeout,
 
 
 def presence_stop(hostname, body, headers, *, addresses=None):
-    """Only a shutdown typing-stop gets an independent, total three-second budget.
+    """Cancel typing for shutdown, even after ordinary network work was cancelled."""
+    return _bounded_stop(hostname, body, headers, addresses, typing=True)
 
-    This is a constrained operation rather than a cancellation override on the
-    general request API: method, endpoint, status, payload shape and Tencent
-    hostname are checked here. Business requests remain under cancel_all().
-    """
+
+def lifecycle_stop(hostname, body, headers, *, addresses=None):
+    return _bounded_stop(hostname, body, headers, addresses, typing=False)
+
+
+def _bounded_stop(hostname, body, headers, addresses, *, typing):
+    # Only these two fixed operations may outlive ordinary network cancellation.
+    error = 'presence_stop_invalid' if typing else 'lifecycle_stop_invalid'
+    if (not isinstance(hostname, str) or not hostname.endswith('.weixin.qq.com')
+            or not re.fullmatch(r'[a-z0-9]+(?:[a-z0-9.-]*[a-z0-9])?', hostname)
+            or '..' in hostname or not isinstance(body, bytes) or len(body) > 32768):
+        raise NetworkFailure(error)
     try:
         value = json.loads(body)
-        if (not isinstance(hostname, str) or not hostname.endswith('.weixin.qq.com')
-                or not re.fullmatch(r'[a-z0-9]+(?:[a-z0-9.-]*[a-z0-9])?', hostname)
-                or '..' in hostname or not isinstance(body, bytes) or len(body) > 32768
-                or not isinstance(value, dict)
-                or set(value) != {'ilink_user_id', 'typing_ticket', 'status', 'base_info'}
-                or type(value['status']) is not int or value['status'] != 2
-                or not isinstance(value['ilink_user_id'], str) or not value['ilink_user_id']
-                or not isinstance(value['typing_ticket'], str) or not value['typing_ticket']):
-            raise NetworkFailure('presence_stop_invalid')
-    except NetworkFailure:
-        raise
+        if not isinstance(value, dict):
+            raise NetworkFailure(error)
+        if typing:
+            path = '/ilink/bot/sendtyping'
+            if (set(value) != {'ilink_user_id', 'typing_ticket', 'status', 'base_info'}
+                    or type(value['status']) is not int or value['status'] != 2
+                    or not isinstance(value['ilink_user_id'], str) or not value['ilink_user_id']
+                    or not isinstance(value['typing_ticket'], str) or not value['typing_ticket']):
+                raise NetworkFailure(error)
+        else:
+            path = '/ilink/bot/msg/notifystop'
+            if (set(value) != {'base_info'} or not isinstance(value['base_info'], dict)
+                    or set(value['base_info']) != {'channel_version', 'bot_agent'}
+                    or not all(isinstance(v, str) and 0 < len(v) <= 128 for v in value['base_info'].values())):
+                raise NetworkFailure(error)
     except (ValueError, TypeError, UnicodeError, RecursionError):
-        raise NetworkFailure('presence_stop_invalid') from None
+        raise NetworkFailure(error) from None
     deadline = time.monotonic() + 3
     cleanup_signal = threading.Event()
     if addresses is None:
@@ -551,4 +564,4 @@ def presence_stop(hostname, body, headers, *, addresses=None):
     exchange.cancellation = cleanup_signal
     exchange._presence_cleanup = True
     exchange.backend.deadline = deadline
-    return exchange.execute('POST', '/ilink/bot/sendtyping', body, headers, 1024 * 1024, {200})
+    return exchange.execute('POST', path, body, headers, 1024 * 1024, {200})

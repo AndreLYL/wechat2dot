@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 
 from .send_recovery import retry_delay
 from .errors import BridgeError
-from .net_transport import DNS_SLOTS, NetworkFailure, PinnedRequest, presence_stop, resolve_addresses_with_ttl
+from wechat2dot import DEFAULT_CHANNEL_VERSION, __version__
+from .net_transport import DNS_SLOTS, NetworkFailure, PinnedRequest, lifecycle_stop, presence_stop, resolve_addresses_with_ttl
 
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
@@ -143,7 +144,8 @@ def _binding(binding: dict) -> dict:
 class IlinkClient:
     """Direct HTTPS client: no environment proxy, redirects, or response logging."""
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, *, channel_version=DEFAULT_CHANNEL_VERSION):
+        self.channel_version = channel_version
         self.clock = clock
         self.poll_timeout = 40.0
         self.connections = set()
@@ -243,9 +245,25 @@ class IlinkClient:
                 with self.connection_lock:
                     self.connections.discard(connection)
 
-    @staticmethod
-    def _base_info() -> dict:
-        return {"channel_version": "0.1.0", "bot_agent": "WechatDotBridge/0.1.0"}
+    def _base_info(self) -> dict:
+        return {"channel_version": self.channel_version, "bot_agent": f"wechat2dot/{__version__}"}
+
+    def notify_lifecycle(self, binding, *, started):
+        checked = _binding(binding)
+        body = {"base_info": self._base_info()}
+        if started:
+            result = self._post(checked, "/ilink/bot/msg/notifystart", body, 3)
+        else:
+            host, _ = _endpoint(checked["base_url"])
+            addresses = _pinned_address(self.resolved[host]) if NETWORK_DNS == "google" and host in self.resolved else None
+            try:
+                response = lifecycle_stop(host, json.dumps(body).encode(), self._headers(checked), addresses=addresses)
+            except NetworkFailure:
+                raise BridgeError("notify_stop_failed") from None
+            result = self._response(response, allow_empty=True)
+        error = _application_error(result)
+        if error:
+            raise BridgeError(error)
 
     def poll(self, binding: dict) -> dict:
         checked = _binding(binding)
@@ -607,6 +625,8 @@ class WeixinWorker:
                 raise BridgeError("response_invalid")
             clock = getattr(self.client, "clock", time.time)
             native = getattr(self.store, "native_messages", False) is True
+            if native and hasattr(self.store, "observe_echoes"):
+                self.store.observe_echoes(binding, messages)
             normalized = [
                 item
                 for message in messages
@@ -665,9 +685,14 @@ class WeixinWorker:
             return True
 
         error = _application_error(response, sendmessage=True)
+        if not error:
+            from .message_format import reference_id
+            if not reference_id(response.get("message_id")):
+                error = "missing_message_id"
         if error:
             status = {"auth_required": "auth_required", "context_required": "context_required",
-                      "possible_context_expired": "context_required", "response_invalid": "uncertain"}.get(error, "failed")
+                      "possible_context_expired": "context_required", "response_invalid": "uncertain",
+                      "missing_message_id": "uncertain"}.get(error, "failed")
             evidence = {"http_status": 200, "context_age_seconds": age}
             if isinstance(response, dict):
                 for key in ("ret", "errcode"):

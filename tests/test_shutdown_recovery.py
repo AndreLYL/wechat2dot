@@ -256,7 +256,7 @@ class ShutdownRecoveryTests(unittest.TestCase):
 
     def test_presence_cleanup_rejects_start_or_message_payload_before_dns(self):
         stop = {"ilink_user_id": "fixture-owner", "typing_ticket": "fixture-ticket", "status": 2,
-                "base_info": IlinkClient._base_info()}
+                "base_info": IlinkClient()._base_info()}
         invalid = [dict(stop, status=1), {"msg": {"text": "synthetic"}}, dict(stop, path="/ilink/bot/sendmessage")]
         with self.network() as (_, factory, dns):
             for value in invalid:

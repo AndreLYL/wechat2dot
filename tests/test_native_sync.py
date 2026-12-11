@@ -77,7 +77,7 @@ class Room:
 class Wx:
     def __init__(self):
         self.calls = []
-        self.result = {}
+        self.result = {"message_id": "fixture-receipt"}
 
     def send(self, b, r):
         self.calls.append(r)
@@ -121,7 +121,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
     def add(self, mid, text, **opts):
         it = dict(
             id=mid,
-            created_at=self.now,
+            created_at=opts.pop("created_at", self.now),
             account_user_id="agent",
             content={"text": text},
             **opts,
@@ -188,6 +188,34 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             all(len(part) <= 3800 and len(part.encode()) <= 8192 for part in parts)
         )
+
+    async def test_first_read_freezes_only_with_settled_server_timestamp(self):
+        self.room.clock_offset = 37
+        stamp = self.now + 36
+        self.add("settled", "ready", created_at=stamp, updated_at=stamp + 0.05)
+        self.add("young", "young", created_at=stamp, updated_at=self.now + 36.8)
+        self.add("unknown", "no timestamp", created_at=stamp)
+        live = self.add("stream", "partial", status="streaming", created_at=stamp, updated_at=stamp)
+        await self.reader.read()
+        def states():
+            return dict(self.s.db.execute("SELECT id,state FROM native_seen"))
+        self.assertEqual(states(), {"settled": "frozen", "young": "observing",
+                                    "unknown": "observing", "stream": "streaming"})
+        self.now += 2
+        live["status"] = "done"
+        await self.reader.read()
+        self.assertEqual(set(states().values()), {"frozen"})
+
+    async def test_absent_clock_sample_requires_two_reads(self):
+        self.add("no-date", "pending", updated_at=self.now)
+        self.now += 2
+        await self.reader.read()
+        def state():
+            return self.s.db.execute("SELECT state FROM native_seen WHERE id='no-date'").fetchone()[0]
+        self.assertEqual(state(), "observing")
+        self.now += 1.2
+        await self.reader.read()
+        self.assertEqual(state(), "frozen")
 
     async def test_initial_link_and_final_text(self):
         it = self.add("stream", "partial", status="streaming")
@@ -347,7 +375,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
         self.s.close()
         self.open()
-        self.wx.result = {}
+        self.wx.result = {"message_id": "new-receipt"}
         attachments.append({"type": "file", "file_id": "second"})
         await self.stable()
         self.assertTrue(await self.out.tick())
@@ -421,6 +449,85 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.wx.calls[0]["text"], "进度\n\n完整")
         self.assertEqual(self.s.history()["reply_layout_fallback"], 1)
 
+    async def test_native_video_and_opt_in_inline_image(self):
+        self.reader.inline_images = True
+        item = self.add("inline-video", "![](https://img.test/photo.png)")
+        item["content"]["attachments"] = [{"type": "file", "file_id": "clip", "mime_type": "video/mp4"}]
+        self.room.download_file = AsyncMock(return_value=(b"clip", "clip.mp4", "application/octet-stream"))
+        await self.stable()
+        inline = {"data": b"photo", "name": "image", "kind": "image"}
+        with patch("wechat2dot.weixin.download_image", return_value=inline) as fetch:
+            while await self.out.tick():
+                pass
+        fetch.assert_called_once_with("https://img.test/photo.png", dns="system")
+        self.assertIn("photo.png", self.wx.calls[0]["text"])
+        self.assertEqual([r["attachment"]["kind"] for r in self.wx.calls[1:]], ["video", "image"])
+
+    async def test_probe_expires_even_if_operator_exits_before_wakeup(self):
+        from scripts.probe_interaction import enqueue
+        from wechat2dot.sync.probes import PROBE_TTL
+
+        self.s.put("probe_runtime_tick", self.now)
+        mid = enqueue(self.s.db, self.now)
+        self.now += PROBE_TTL + 1
+        self.assertTrue(await self.out.tick())
+        self.assertFalse(self.wx.calls)
+        self.assertEqual(self.s.db.execute("SELECT state FROM native_out WHERE id=?", (mid,)).fetchone()[0],
+                         "expired")
+
+    async def test_operator_probe_reports_http_and_echo_separately(self):
+        import asyncio
+        import time
+        from scripts import probe_interaction
+        from wechat2dot.sync import delivery
+
+        self.now = time.time()
+        self.s.db.execute("UPDATE notification_routes SET created_at=?", (self.now - 1,))
+        self.s.put("probe_runtime_tick", self.now)
+
+        def sample():
+            with closing(probe_interaction._open(self.path.parent, True)) as db:
+                return probe_interaction.send(db, 2)
+        task = asyncio.create_task(asyncio.to_thread(sample))
+        for _ in range(100):
+            if self.s.db.execute("SELECT 1 FROM native_out WHERE state='queued'").fetchone():
+                break
+            await asyncio.sleep(.01)
+        self.assertTrue(await self.out.tick())
+        mid = self.wx.calls[-1]["client_id"]
+        delivery.echoes(self.s, self.s.get_binding(),
+                        [{"message_type": 2, "client_id": mid, "to_user_id": "me"}])
+        result = await task
+        self.assertEqual((result["accepted"], result["matched"], result["http_receipt"]), (1, 1, 1))
+
+    async def test_probe_refuses_automatic_retry_after_known_prewrite_failure(self):
+        from scripts.probe_interaction import enqueue
+
+        self.s.put("probe_runtime_tick", self.now)
+        mid = enqueue(self.s.db, self.now)
+        self.wx.result = TransientPreSendError("dns_rejected")
+        self.assertTrue(await self.out.tick())
+        self.now += 2
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(len(self.wx.calls), 1)
+        self.assertEqual(self.s.db.execute("SELECT state FROM native_out WHERE id=?", (mid,)).fetchone()[0],
+                         "expired")
+
+    async def test_inline_image_failure_is_local_and_never_retried(self):
+        from wechat_dot_bridge.net_transport import NetworkFailure
+
+        self.reader.inline_images = True
+        self.add("inline-bad", "![](https://example.test/missing.jpg)")
+        await self.stable()
+        with patch("wechat2dot.weixin.download_image", side_effect=NetworkFailure("timeout")) as fetch:
+            while await self.out.tick():
+                pass
+            self.s.recover()
+            self.assertFalse(await self.out.tick())
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(self.wx.calls), 1)
+        self.assertEqual(self.s.history()["inline_image_unavailable"], 1)
+
     async def test_formatted_parts_reuse_persisted_text_and_ids_on_retry(self):
         item = self.add("retry-layout", "## 进度\n\n" + "文" * 3000)
         await self.stable()
@@ -440,7 +547,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.open()
         self.s.recover()
         self.now = retry_at + 1
-        self.wx.result = {}
+        self.wx.result = {"message_id": "new-receipt"}
         item["content"]["text"] = "## 编辑后的文字"
         await self.stable()
         while await self.out.tick():
@@ -657,6 +764,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.assertEqual(self.s.status()["outbox"], {"waiting_context": 1})
         self.inbound("/ping", "fresh", "context2")
         await self.inbox.tick(self.reader.read)
+        self.now += 3
         await self.out.tick()
         await self.out.tick()
         self.assertIn("1 条", self.wx.calls[0]["text"])
@@ -686,6 +794,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.now += 1
         self.inbound("/ping", "second-fresh", "context3")
         await self.stable()
+        self.now += 3
         self.assertTrue(await self.out.tick())
         self.assertEqual([m["text"] for m in self.wx.calls], ["fresh reply"])
         self.assertEqual(self.s.status()["outbox"], {"archived": 41, "accepted": 1})
@@ -727,7 +836,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.inbound("/ping", "newer", "context3")
         self.assertFalse(await self.out.tick())
         self.now += 92
-        self.wx.result = {}
+        self.wx.result = {"message_id": "new-receipt"}
         self.assertTrue(await self.out.tick())
         self.assertEqual(self.wx.calls[-1]["text"], "fresh reply")
         self.assertFalse(await self.out.tick())
@@ -746,6 +855,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.s.enqueue("fresh", 0, self.now, "text", "first reply")
         self.now += 1
         self.inbound("/ping", "renew-again", "newer")
+        self.now += 3
         self.assertTrue(await self.out.tick())
         self.assertEqual(self.wx.calls[-1]["text"], "first reply")
         self.out.backlog_policy = "replay"
@@ -772,6 +882,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
                 poller.enqueue("fresh", 0, self.now, "text", "new reply")
             return {"ret": -2}
 
+        self.now += 3
         with patch.object(self.wx, "send", side_effect=refresh_while_sending):
             self.assertTrue(await self.out.tick())
         self.assertTrue(await self.out.tick())
@@ -790,6 +901,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.assertTrue(await self.out.tick())
         self.assertIn("距最近微信来信", self.wx.calls[-1]["text"])
         self.assertFalse(await self.out.tick())
+        self.now += 3
         self.inbound("/resume", "owner-resume", "fresh")
         await self.inbox.tick(self.reader.read)
         while await self.out.tick():
@@ -808,7 +920,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.now += 0.9
         self.assertFalse(await self.out.tick())
         self.now += 0.11
-        self.wx.result = {}
+        self.wx.result = {"message_id": "new-receipt"}
         self.assertTrue(await self.out.tick())
         self.assertEqual(len(self.wx.calls), 2)
         self.assertEqual(self.wx.calls[0], self.wx.calls[1])
@@ -856,7 +968,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         names = [f"image-{n}" for n in range(5)]
         album["content"]["attachments"] = [{"type": "file", "file_id": name} for name in names]
         await self.stable()
-        self.wx.result = {"ret": 0}
+        self.wx.result = {"ret": 0, "message_id": "album-receipt"}
         for _ in range(3):
             self.assertTrue(await self.out.tick())
         self.wx.result = {"ret": -2, "errmsg": "prepare failed"}
@@ -871,7 +983,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.s.close()
         self.open()
         self.inbound("Continue", "fresh", "context2")
-        self.wx.result = {"ret": 0}
+        self.wx.result = {"ret": 0, "message_id": "album-receipt"}
         while await self.out.tick():
             pass
         recovered = [part for part in self.wx.calls if part["context_token"] == "context2"
@@ -970,6 +1082,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.now += 610
         self.add("new", text)
         await self.stable()
+        self.now += 3  # Push coalescing window.
         self.assertTrue(await self.out.tick())
         self.assertEqual(self.wx.calls[0]["text"], text)
 
@@ -1014,7 +1127,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.assertTrue(await self.out.tick())
         self.assertEqual(
             self.wx.calls[0]["text"],
-            "审批检查\n" + approval_view(data).describe(code),
+            "**审批检查**\n" + approval_view(data).describe(code),
         )
         self.room.approval_details = AsyncMock(
             return_value={

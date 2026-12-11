@@ -41,7 +41,7 @@ SAFE_ERRORS = frozenset({
     "possible_context_expired", "http_rate_limited", "invalid_send_response", "invalid_send_status", "invalid_destination",
     "invalid_api_destination", "non_public_api_address", "http_error",
     "operation_failed", "account_disabled", "context_expired", "retry_limit",
-    "endpoint_rejected", "dns_rejected", "response_invalid", "binding_invalid",
+    "endpoint_rejected", "dns_rejected", "response_invalid", "missing_message_id", "binding_invalid",
     "binding_ambiguous", "import_failed", "gateway_error", "invalid_reply",
 })
 
