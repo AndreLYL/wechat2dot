@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .send_recovery import retry_delay
 from .errors import BridgeError
-from .net_transport import DNS_SLOTS, NetworkFailure, PinnedRequest, presence_stop, resolve_addresses
+from .net_transport import DNS_SLOTS, NetworkFailure, PinnedRequest, presence_stop, resolve_addresses_with_ttl
 
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
@@ -29,6 +29,7 @@ MAX_TEXT_BYTES = 8192
 MAX_CONTEXT_BYTES = 16384
 MAX_CURSOR_BYTES = 65536
 DNS_TIMEOUT_SECONDS = 10.0
+MAX_ILINK_DNS_TTL = 60
 _DNS_SLOTS = DNS_SLOTS
 NETWORK_DNS = "system"
 _ID = re.compile(r"[A-Za-z0-9@._-]{1,128}\Z")
@@ -90,13 +91,23 @@ def configure_network(dns="system"):
     NETWORK_DNS = dns
 
 
-def _resolve_public(host: str) -> str:
-    """Shared bounded DNS validates every answer before selecting an address."""
+class TransientPreSendError(BridgeError):
+    """The transport failed transiently before it could write an iLink request."""
+
+
+def _resolve_endpoint(host, dns):
     try:
-        return resolve_addresses(host, dns=NETWORK_DNS, timeout=DNS_TIMEOUT_SECONDS, slots=_DNS_SLOTS)[0][3][0]
+        addresses, ttl = resolve_addresses_with_ttl(host, dns=dns, timeout=DNS_TIMEOUT_SECONDS, slots=_DNS_SLOTS)
+        return addresses[0][3][0], ttl
     except NetworkFailure as error:
         category = {"timeout": "network_timeout", "cancelled": "network_cancelled"}.get(error.category, "dns_rejected")
+        if error.category in ("network", "timeout", "dns_temporary"):
+            raise TransientPreSendError(category) from None
         raise BridgeError(category) from None
+
+
+def _resolve_public(host: str) -> str:
+    return _resolve_endpoint(host, NETWORK_DNS)[0]
 
 
 def _pinned_address(address):
@@ -136,8 +147,25 @@ class IlinkClient:
         self.clock = clock
         self.poll_timeout = 40.0
         self.connections = set()
-        self.connection_lock = __import__("threading").Lock()
+        self.connection_lock = threading.Lock()
         self.resolved = {}
+        self._dns_cache = None
+
+    def _address(self, host):
+        # libc owns caching for system DNS. It does not expose an answer TTL.
+        if NETWORK_DNS != "google":
+            return _resolve_public(host)
+        with self.connection_lock:
+            cached = self._dns_cache
+            if cached and cached[0] == host and time.monotonic() < cached[2]:
+                return cached[1]
+        started = time.monotonic()
+        address, ttl = _resolve_endpoint(host, "google")
+        with self.connection_lock:
+            # A slower concurrent lookup must not overwrite a newer answer.
+            if self._dns_cache is cached:
+                self._dns_cache = (host, address, started + min(ttl, MAX_ILINK_DNS_TTL))
+        return address
 
     def cancel(self):
         with self.connection_lock:
@@ -175,7 +203,7 @@ class IlinkClient:
     def _post(self, binding: dict, path: str, body: dict, timeout: float, allow_empty=False) -> dict:
         binding = _binding(binding)
         host, _origin = _endpoint(binding["base_url"])
-        address = _resolve_public(host)
+        address = self._address(host)
         self.resolved[host] = address
         connection = None
         try:
@@ -199,6 +227,12 @@ class IlinkClient:
             raise
         except NetworkFailure as error:
             category = {"timeout": "network_timeout", "response_too_large": "response_too_large", "cancelled": "network_cancelled"}.get(error.category, "network_error")
+            if error.phase in ("connect", "tls"):
+                with self.connection_lock:
+                    if self._dns_cache and self._dns_cache[:2] == (host, address):
+                        self._dns_cache = None
+                if error.category in ("network", "timeout"):
+                    raise TransientPreSendError(category) from None
             failure = BridgeError(category)
             failure._network_phase = error.phase
             raise failure from None

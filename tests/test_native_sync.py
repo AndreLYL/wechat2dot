@@ -17,6 +17,7 @@ from wechat2dot.sync.room import RoomReader, weixin_text
 from wechat2dot.sync.store import NativeStore, digest
 from wechat2dot.weixin import Outgoing, NotificationDispatch
 from wechat_dot_bridge.errors import BridgeError
+from wechat_dot_bridge.transport import TransientPreSendError
 
 B = Binding("account", "dot", "room", ("agent",), ("owner",), "test")
 CODEX_URI = "codex://threads/00000000-0000-4000-8000-000000000001"
@@ -794,6 +795,40 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         while await self.out.tick():
             pass
         self.assertEqual(self.wx.calls[-1]["text"], "while away")
+    async def test_transient_dns_retry_survives_restart_and_sends_one_copy(self):
+        self.add("fast", "ordinary reply")
+        await self.stable()
+        self.wx.result = TransientPreSendError("dns_rejected")
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"queued": 1})
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.now += 0.9
+        self.assertFalse(await self.out.tick())
+        self.now += 0.11
+        self.wx.result = {}
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(len(self.wx.calls), 2)
+        self.assertEqual(self.wx.calls[0], self.wx.calls[1])
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 1})
+
+    async def test_only_one_fast_retry_and_no_retry_after_ambiguous_outcome(self):
+        self.add("interrupted", "ordinary reply")
+        await self.stable()
+        self.wx.result = TransientPreSendError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.now += 1
+        self.assertTrue(await self.out.tick())
+        self.now += 59
+        self.assertFalse(await self.out.tick())
+        self.now += 1
+        self.wx.result = BridgeError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.now += 120
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"uncertain": 1})
 
     async def test_rejection_by_age_and_real_rate_limit(self):
         self.add("retry", "hello")

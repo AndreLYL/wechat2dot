@@ -124,7 +124,12 @@ def resolve_public_addresses(host, timeout=DNS_TIMEOUT, slots=None):
 
 
 def resolve_addresses(host, *, dns="system", proxy=None, timeout=DNS_TIMEOUT, slots=None):
-    """Resolve a caller-authorized hostname, with no route or credential input.
+    addresses, _ = resolve_addresses_with_ttl(host, dns=dns, proxy=proxy, timeout=timeout, slots=slots)
+    return addresses
+
+
+def resolve_addresses_with_ttl(host, *, dns="system", proxy=None, timeout=DNS_TIMEOUT, slots=None):
+    """Return validated endpoints and the shortest advertised TTL in seconds.
 
     Google DoH uses a fixed public provider address and provider TLS identity.
     Its answer only supplies numeric endpoints: aliases never become new DNS
@@ -132,7 +137,7 @@ def resolve_addresses(host, *, dns="system", proxy=None, timeout=DNS_TIMEOUT, sl
     """
     proxy_port(proxy)
     if dns == "system":
-        return resolve_public_addresses(host, timeout, slots)
+        return resolve_public_addresses(host, timeout, slots), 0
     if dns != "google":
         raise NetworkFailure("dns_invalid")
     if (not isinstance(host, str) or not host or len(host) > 253
@@ -162,10 +167,13 @@ def resolve_addresses(host, *, dns="system", proxy=None, timeout=DNS_TIMEOUT, sl
             or not 1 <= len(value["Answer"]) <= 16):
         raise NetworkFailure("dns_failed")
     result = []
+    ttls = []
     for record in value["Answer"]:
         if (not isinstance(record, dict) or type(record.get("type")) is not int
                 or record["type"] not in (1, 5) or not isinstance(record.get("data"), str)):
             raise NetworkFailure("dns_failed")
+        ttl = record.get("TTL")
+        ttls.append(ttl if type(ttl) is int and 0 <= ttl <= 0x7fffffff else 0)
         if record["type"] == 5:
             if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}\.?", record["data"])
                     or ".." in record["data"]):
@@ -179,7 +187,7 @@ def resolve_addresses(host, *, dns="system", proxy=None, timeout=DNS_TIMEOUT, sl
             result.append(entry)
     if not result:
         raise NetworkFailure("dns_failed")
-    return result
+    return result, min(ttls)
 
 
 def _resolve_public_addresses(host, timeout, slots, token, *, deadline=None):
@@ -197,8 +205,10 @@ def _resolve_public_addresses(host, timeout, slots, token, *, deadline=None):
         try:
             entries = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
             resolved.put((True, entries))
+        except socket.gaierror as error:
+            resolved.put((False, "dns_temporary" if error.errno == socket.EAI_AGAIN else "dns_failed"))
         except Exception:
-            resolved.put((False, None))
+            resolved.put((False, "dns_failed"))
         finally:
             slots.release()
 
@@ -223,7 +233,7 @@ def _resolve_public_addresses(host, timeout, slots, token, *, deadline=None):
     if time.monotonic() >= deadline:
         raise NetworkFailure("timeout")
     if not ok:
-        raise NetworkFailure("dns_failed")
+        raise NetworkFailure(entries)
     return checked_addresses(entries)
 
 
@@ -377,7 +387,7 @@ class _PinnedBackend(httpcore.NetworkBackend):
                 raise
             except OSError:
                 self.release(raw)
-        raise NetworkFailure("network")
+        raise NetworkFailure("network", phase="connect")
 
 
 @dataclass(frozen=True, repr=False)

@@ -5,7 +5,7 @@ import json
 
 from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.media import MediaWorker, safe_name
-from wechat_dot_bridge.transport import IlinkClient, WeixinWorker, _application_error
+from wechat_dot_bridge.transport import IlinkClient, TransientPreSendError, WeixinWorker, _application_error
 from wechat2dot.dot.http import FileTooLarge, FileUnavailable, NetworkError
 from wechat2dot.dot.client import AccountChanged, DotError, DotProtocolError
 from .sync.store import digest
@@ -221,12 +221,14 @@ class Outgoing:
             ).rowcount
             if not changed:
                 return False
+        transient_pre_send = False
         delay, http, ret = 0, None, None
         try:
             response = await asyncio.to_thread(self.client.send, binding, reply)
             error = _application_error(response, sendmessage=True)
             http, ret = 200, response.get("ret", response.get("errcode"))
         except BridgeError as e:
+            transient_pre_send = isinstance(e, TransientPreSendError)
             error = e.code
             http, delay = getattr(e, "http_status", None), getattr(e, "retry_delay", 0)
         age = max(0, now - ctx["created_at"])
@@ -239,6 +241,10 @@ class Outgoing:
             ):
                 state = "waiting_context"
                 self.close_window(ctx, after_send=True)
+            elif transient_pre_send:
+                state = "queued" if row["attempts"] < 2 else "failed"
+                if state == "queued":
+                    retry = s.clock() + (1 if row["attempts"] == 0 else 60)
             elif error in (
                 "http_rate_limited",
                 "rate_limited",

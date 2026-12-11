@@ -103,7 +103,7 @@ async def service_loop(root, config, s, stack):
     def connection():
         return stack.enter_context(closing(NativeStore(state)))
 
-    poller = WeixinWorker(connection())
+    poller = WeixinWorker(connection(), out.client)
     media = MediaWorker(connection(), max_file_bytes=config.inbound_file_bytes)
     direct = NotificationDispatch(connection(), out.client)
 
@@ -357,7 +357,6 @@ async def service_loop(root, config, s, stack):
                 live_jobs.remove(task)
                 task.result()
     finally:
-        poller.client.cancel()
         out.client.cancel()
         cancel_all()
         for task in [waiter, *jobs]:
