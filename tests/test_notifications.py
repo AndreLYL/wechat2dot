@@ -22,7 +22,7 @@ class FixtureClient(IlinkClient):
     def __init__(self):
         super().__init__()
         self.posts = []
-        self.response = {}
+        self.response = None
         self.failure = None
 
     def _post(self, binding, path, body, timeout, allow_empty=False):
@@ -30,7 +30,7 @@ class FixtureClient(IlinkClient):
         self.posts.append(body)
         if self.failure:
             raise BridgeError(self.failure)
-        return self.response
+        return self.response if self.response is not None else {"message_id": str(1000 + len(self.posts))}
 
 
 class NotificationTests(unittest.TestCase):
@@ -113,7 +113,7 @@ class NotificationTests(unittest.TestCase):
         self.assertFalse(self.worker.send_once())
         self.now += 1
         self.incoming("fresh", "new-context")
-        self.client.response = {}
+        self.client.response = None
         self.assertTrue(self.worker.send_once())
         self.assertEqual(self.client.posts[-1]["msg"]["context_token"], "new-context")
 
@@ -181,6 +181,7 @@ class NotificationTests(unittest.TestCase):
         self.incoming()
         self.enable()
         for key, response, failure, expected in [("reject", {"ret": 123}, None, "failed"),
+                ("empty-200", {}, None, "uncertain"),
                 ("timeout", {}, "network_timeout", "uncertain"), ("invalid", {"unexpected": 1}, None, "uncertain")]:
             self.client.response, self.client.failure = response, failure
             item = self.queue(key)
@@ -205,7 +206,7 @@ class NotificationTests(unittest.TestCase):
         self.incoming("same-token")
         self.assertFalse(self.worker.send_once())
         self.incoming("new-token", "fresh-context")
-        self.client.response = {"ret": 0}
+        self.client.response = {"ret": 0, "message_id": "4101"}
         self.assertTrue(self.worker.send_once())
         self.assertFalse(self.worker.send_once())
         self.assertEqual(self.store.notification_status(notice["notification_id"])["status"], "accepted")

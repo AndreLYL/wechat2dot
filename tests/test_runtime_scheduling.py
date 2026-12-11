@@ -39,7 +39,7 @@ class RecordingClient:
     def send(self, binding, reply):
         self.sends.append(time.monotonic())
         self.sent.set()
-        return {}
+        return {"message_id": reply["client_id"]}
 
     def cancel(self):
         pass

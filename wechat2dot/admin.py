@@ -69,7 +69,8 @@ def execute(name, argv):
         return asyncio.run(doctor(root, p.parse_args(argv).live))
     if name == "status":
         p.add_argument("--json", action="store_true")
-        structured = p.parse_args(argv).json
+        p.add_argument("--latency", action="store_true")
+        options = p.parse_args(argv)
         config = Config.load(root, required=False)
         if not (root / "state/bridge.sqlite3").exists():
             data = dict(
@@ -82,12 +83,19 @@ def execute(name, argv):
         else:
             with closing(NativeStore(root / "state")) as s:
                 data = s.status(config.window)
-        if structured:
-            return data
-        from .status import render
-
-        print(render(data))
-        return 0
+                if options.latency:
+                    from .sync.latency import report
+                    data["latency"] = report(s.db)
+        from .status import exit_code, render
+        if options.json:
+            import json
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            print(render(data))
+            if options.latency:
+                from .sync.latency import describe
+                print(describe(data.get("latency", {})))
+        return exit_code(data)
     if name == "uninstall":
         p.add_argument("--purge", action="store_true")
         purge = p.parse_args(argv).purge

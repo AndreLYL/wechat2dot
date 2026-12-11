@@ -230,7 +230,7 @@ class Operators(unittest.TestCase):
     def test_native_status_without_setup_has_no_database_side_effect(self):
         out = io.StringIO()
         with redirect_stdout(out):
-            self.assertEqual(main(["status", "--json"]), 0)
+            self.assertEqual(main(["status", "--json"]), 2)
         self.assertEqual(json.loads(out.getvalue())["issues"], ["setup_required"])
         self.assertFalse((self.root / "state/bridge.sqlite3").exists())
 
@@ -329,6 +329,9 @@ class NativeDaemon(unittest.IsolatedAsyncioTestCase):
         for stage in ("download", "upload"):
             with self.subTest(stage=stage):
                 await self._round_trip(push_event=True, blocked_stage=stage)
+
+    async def test_slow_typing_ticket_does_not_delay_room_post_or_send(self):
+        await self._round_trip(push_event=True, blocked_stage="typing")
 
     async def _round_trip(self, *, push_event, blocked_stage=None, early_event=False, idle=False):
         from contextlib import ExitStack
@@ -450,7 +453,7 @@ class NativeDaemon(unittest.IsolatedAsyncioTestCase):
 
         def send(binding_row, payload):
             received.append(payload["text"])
-            return {"ret": 0}
+            return {"ret": 0, "message_id": "weixin-receipt"}
 
         room = Room()
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -498,6 +501,15 @@ class NativeDaemon(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(
                 patch("wechat_dot_bridge.transport.IlinkClient.send", side_effect=send)
             )
+            lifecycle = stack.enter_context(patch("wechat_dot_bridge.transport.IlinkClient.notify_lifecycle"))
+            ticket = stack.enter_context(patch("wechat_dot_bridge.transport.IlinkClient.typing_ticket", return_value="ticket"))
+            if blocked_stage == "typing":
+                def slow_ticket(*_):
+                    slow_download()
+                    return "ticket"
+                ticket.side_effect = slow_ticket
+            stack.enter_context(patch("wechat_dot_bridge.transport.IlinkClient.send_typing"))
+            stack.enter_context(patch("wechat_dot_bridge.transport.IlinkClient.stop_typing"))
             worker = asyncio.create_task(service_loop(root, cfg, s, stack))
             try:
                 async with asyncio.timeout(15):
@@ -528,3 +540,4 @@ class NativeDaemon(unittest.IsolatedAsyncioTestCase):
                 release_download.set()
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
+            self.assertEqual([call.kwargs["started"] for call in lifecycle.call_args_list], [True, False])

@@ -8,7 +8,10 @@ wechat2dot includes code and tests derived from:
 The original bridge incorporates Tencent/openclaw-weixin protocol and media
 work and silk-wasm support. Their MIT notices are preserved under licenses/.
 Tencent reference revision: 24de5c9eb0dd5e595d7e2d090ed8a3f82870d42c;
-the Markdown filter is copied from that reference. The optional audio helper
+the Markdown filter is copied from that reference. The same file at Tencent
+revision ffc7ae1 (src/messaging/markdown-filter.ts) is the MIT source for
+wechat2dot/sync/markdown_filter.py. Its Git blob is
+52c1d4f00ec0e31862c0259b0e1ec3ec13c7d6c8. The optional audio helper
 uses silk-wasm 3.7.1. Runtime dependencies are installed separately with their
 distribution notices; FFmpeg is optional and is not bundled in this repository.
 OpenAI tunnel-client is a separate user-supplied official binary and is not

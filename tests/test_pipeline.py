@@ -40,7 +40,7 @@ class FixtureWeixin(IlinkClient):
     def __init__(self, clock):
         super().__init__(clock)
         self.poll_response = {"ret": 0, "msgs": [], "get_updates_buf": ""}
-        self.send_response = {}  # Explicitly allowed by Tencent's official tests.
+        self.send_response = None
         self.send_failure = None
         self.posts = []
 
@@ -52,6 +52,8 @@ class FixtureWeixin(IlinkClient):
         self.posts.append(json.loads(json.dumps(body)))
         if self.send_failure:
             raise BridgeError(self.send_failure)
+        if self.send_response is None:
+            return {"message_id": str(2000 + len(self.posts))}
         return json.loads(json.dumps(self.send_response))
 
 

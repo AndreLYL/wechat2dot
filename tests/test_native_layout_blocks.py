@@ -72,7 +72,7 @@ class NativeLayoutBlocks(unittest.TestCase):
         )
         self.assertEqual(
             render('![图](https://example.com/p.png "示例")'),
-            '[图](https://example.com/p.png "示例")（示例）',
+            '[图](<https://example.com/p.png>)（示例）',
         )
         self.assertEqual(
             render("![](https://example.com/p.png)"),

@@ -150,39 +150,43 @@ class NotificationStore:
 
     def claim_notification(self):
         with self._transaction():
-            now = self.clock()
-            self._expire_notifications(now)
-            b = self._binding()
-            p = self._notification_policy(b)
-            if not b["enabled"] or b["status"] != "ready" or b["send_retry_at"] > now or not p["enabled"] or p["paused"]:
+            return self._claim_notification()
+
+    def _claim_notification(self):
+        """Claim under the caller's write transaction."""
+        now = self.clock()
+        self._expire_notifications(now)
+        b = self._binding()
+        p = self._notification_policy(b)
+        if not b["enabled"] or b["status"] != "ready" or b["send_retry_at"] > now or not p["enabled"] or p["paused"]:
+            return None
+        if p["quiet_start"] is not None:
+            start, end = minute(p["quiet_start"]), minute(p["quiet_end"])
+            current = int(now // 60 + p["utc_offset_minutes"]) % 1440
+            quiet = start <= current < end if start < end else current >= start or current < end
+            if quiet:
                 return None
-            if p["quiet_start"] is not None:
-                start, end = minute(p["quiet_start"]), minute(p["quiet_end"])
-                current = int(now // 60 + p["utc_offset_minutes"]) % 1440
-                quiet = start <= current < end if start < end else current >= start or current < end
-                if quiet:
-                    return None
-            context = self._notification_context(b)
-            # A context-rejected head must not block unrelated queued notifications.
-            row = self.db.execute("""SELECT * FROM notifications WHERE account=? AND peer=? AND
-                (status='queued' OR (status='context_required' AND COALESCE(context_id,'')!=?
-                       AND (context_hash IS NULL OR context_hash!=?)))
-                ORDER BY created_at,rowid LIMIT 1""",
-                (b["id"], b["owner"], context["context_id"] if context else "",
-                 token_digest(context["context_token"]) if context else "")).fetchone()
-            if row is None:
-                return None
-            if context is None:
-                self.db.execute("UPDATE notifications SET status='context_required',error='fresh_context_required' WHERE id=?", (row["id"],))
-                return None
-            if row["attempts"] >= 3:
-                self.db.execute("UPDATE notifications SET status='failed',error='retry_limit' WHERE id=?", (row["id"],))
-                return None
-            self.db.execute("UPDATE notifications SET status='sending',error=NULL,context_id=?,context_hash=?,attempts=attempts+1 WHERE id=?",
-                            (context["context_id"], token_digest(context["context_token"]), row["id"]))
-            return {"notification_id": row["id"], "client_id": row["id"], "peer": b["owner"],
-                    "text": row["text"], "context_token": context["context_token"],
-                    "context_age_seconds": max(0, int(now - context["created_at"]))}
+        context = self._notification_context(b)
+        # A context-rejected head must not block unrelated queued notifications.
+        row = self.db.execute("""SELECT * FROM notifications WHERE account=? AND peer=? AND
+            (status='queued' OR (status='context_required' AND COALESCE(context_id,'')!=?
+                   AND (context_hash IS NULL OR context_hash!=?)))
+            ORDER BY created_at,rowid LIMIT 1""",
+            (b["id"], b["owner"], context["context_id"] if context else "",
+             token_digest(context["context_token"]) if context else "")).fetchone()
+        if row is None:
+            return None
+        if context is None:
+            self.db.execute("UPDATE notifications SET status='context_required',error='fresh_context_required' WHERE id=?", (row["id"],))
+            return None
+        if row["attempts"] >= 3:
+            self.db.execute("UPDATE notifications SET status='failed',error='retry_limit' WHERE id=?", (row["id"],))
+            return None
+        self.db.execute("UPDATE notifications SET status='sending',error=NULL,context_id=?,context_hash=?,attempts=attempts+1 WHERE id=?",
+                        (context["context_id"], token_digest(context["context_token"]), row["id"]))
+        return {"notification_id": row["id"], "client_id": row["id"], "peer": b["owner"],
+                "text": row["text"], "context_token": context["context_token"],
+                "context_age_seconds": max(0, int(now - context["created_at"]))}
 
     def finish_notification(self, notification_id, status, error=None, *, evidence=None):
         from .store import SEND_OUTCOMES, _safe_error

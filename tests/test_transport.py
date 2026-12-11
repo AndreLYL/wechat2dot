@@ -249,7 +249,7 @@ class MessageAndWorkerTests(unittest.TestCase):
     def test_send_acceptance_is_not_claimed_as_confirmed_delivery(self):
         store = FakeStore()
         client = Mock()
-        client.send.return_value = {"ret": 0}
+        client.send.return_value = {"ret": 0, "message_id": "5101"}
         self.assertTrue(WeixinWorker(store, client).send_once())
         self.assertEqual(store.finished, [("opaque-message", "accepted", None)])
 
@@ -264,8 +264,20 @@ class MessageAndWorkerTests(unittest.TestCase):
             WeixinWorker(store, client).send_once()
             self.assertEqual(store.finished, [("opaque-message", status, error)])
 
+    def test_missing_receipt_is_uncertain_and_never_retried(self):
+        for response in [{}, {"ret": None}, {"ret": 0}, {"errcode": None}]:
+            with self.subTest(response=response):
+                store, client = FakeStore(), Mock()
+                client.send.return_value = response
+                worker = WeixinWorker(store, client)
+                self.assertTrue(worker.send_once())
+                self.assertFalse(worker.send_once())
+                self.assertEqual(store.finished, [("opaque-message", "uncertain", "missing_message_id")])
+                client.send.assert_called_once()
+
     def test_official_omitted_null_and_zero_success_codes(self):
-        for response in [{}, {"ret": None}, {"ret": 0}, {"errcode": None}, {"message_id": "123"}]:
+        for number, codes in enumerate([{}, {"ret": None}, {"ret": 0}, {"errcode": None}], 5200):
+            response = {"message_id": str(number), **codes}
             store, client = FakeStore(), Mock()
             client.send.return_value = response
             self.assertTrue(WeixinWorker(store, client).send_once())
@@ -430,7 +442,7 @@ class PersistenceIntegrationTests(unittest.TestCase):
             client = Mock()
             client.clock.return_value = 100
             client.poll.return_value = {"ret": 0, "msgs": [message(context_token="")], "get_updates_buf": "first"}
-            client.send.return_value = {"ret": 0}
+            client.send.return_value = {"ret": 0, "message_id": "5102"}
             store = Store(Path(temporary) / "state")
             try:
                 store.import_binding(FIXTURE)

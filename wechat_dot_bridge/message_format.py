@@ -141,4 +141,7 @@ def reference_id(value):
     if not isinstance(value,str): return None
     value=value.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}",value) or value=="0": return None
-    return str(int(value)) if value.isdigit() else value
+    if value.isdigit():
+        normalized = str(int(value))
+        return normalized if normalized != "0" else None
+    return value

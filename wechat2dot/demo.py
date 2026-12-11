@@ -47,7 +47,7 @@ def run_demo():
                     "item_list": [{"type": 1, "text_item": {"text": "帮我整理会议要点"}}]}]}
             if path == "/ilink/bot/sendmessage":
                 sent.append(body)
-                return {"ret": 0}
+                return {"ret": 0, "message_id": "demo-receipt"}
             raise AssertionError("Unexpected network boundary")
 
     def callback(url, body, headers):

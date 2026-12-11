@@ -12,8 +12,9 @@ import time
 from wechat_dot_bridge.cli import acquire_lock
 from wechat_dot_bridge.media import MediaWorker, configure_network as media_network
 from wechat_dot_bridge.net_transport import cancel_all, reset_cancellation
-from wechat_dot_bridge.transport import WeixinWorker, configure_network
+from wechat_dot_bridge.transport import IlinkClient, WeixinWorker, configure_network
 from .config import Config, atomic_file
+from . import DEFAULT_CHANNEL_VERSION
 from .dot.auth import Auth, AuthRequired, AuthUnavailable
 from .dot.client import (
     AccountChanged,
@@ -21,17 +22,19 @@ from .dot.client import (
     DotError,
     DotProtocolError,
     binding_for,
+    timestamp_of,
 )
 from .dot.http import Http, NetworkError
 from .dot.live import DotLive
 from .keepalive import Keepalive
 from .platform import private_directory
 from .sync.incoming import Incoming
+from .sync import alerts
 from .sync.cards import update_cards
 from .sync.room import RoomReader
-from .sync.store import NativeStore
+from .sync.store import NativeStore, digest
 from .vault import token_store
-from .weixin import NotificationDispatch, Outgoing
+from .weixin import NotificationDispatch, Outgoing, Presence
 
 
 ROOM_IDLE_RECHECK = 15
@@ -82,10 +85,20 @@ async def service_loop(root, config, s, stack):
     )
     s.pin(b)
     s.recover()
+    s.put("probe_session", {
+        "start": s.clock(),
+        "inbound_row": s.db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0],
+        "channel": "default" if config.channel_version == DEFAULT_CHANNEL_VERSION else
+                   "legacy" if config.channel_version == "0.1.0" else "custom",
+    })
     s.put("socket", False)
     # A persisted protocol stop is cleared by this startup's verified discovery and page read.
     stop = asyncio.Event()
     wake = asyncio.Event()
+    send_wake, receive_wake = asyncio.Event(), asyncio.Event()
+    media_wake, cards_wake = asyncio.Event(), asyncio.Event()
+    s.on_enqueue = send_wake.set
+    loop = asyncio.get_running_loop()
     force = True
     checked_room = False
     retry_until = 0
@@ -93,17 +106,44 @@ async def service_loop(root, config, s, stack):
     last_active = None
     pending_room_event = False
     health = {"wx": time.monotonic(), "dot": time.monotonic()}
-    reader = RoomReader(s, dot, b)
+    reader = RoomReader(s, dot, b, inline_images=config.inline_images)
     inbox = Incoming(s, dot, b, config.window)
     out = Outgoing(
-        s, dot, b, config.window, config.retention, backlog_policy=config.backlog_policy
+        s, dot, b, config.window, config.retention, backlog_policy=config.backlog_policy,
+        client=IlinkClient(channel_version=config.channel_version),
+        reply_window_seconds=config.reply_window_seconds, push_budget=config.push_budget,
     )
     keep = Keepalive(s, config)
 
     def connection():
         return stack.enter_context(closing(NativeStore(state)))
 
-    poller = WeixinWorker(connection(), out.client)
+    credentials = s.get_binding()
+
+    def presence_route():
+        binding = s._binding()
+        if (not binding["enabled"] or binding["status"] != "ready" or s.get("paused")
+                or s.get("protocol_stop") or s.get("dot_error") in ("auth_required", "account_changed")
+                or max(s.get("wx_retry", 0), binding["send_retry_at"]) > s.clock()):
+            return None
+        ctx = out.route()
+        if (not ctx or s.clock() - ctx["created_at"] >= config.window
+                or s.get("closed_context") == digest(ctx["context_token"])):
+            return None
+        return credentials, ctx["context_token"]
+
+    presence = Presence(out.client, presence_route, enabled=config.typing, event=s.event)
+    out.on_complete = presence.complete
+
+    def owner_received():
+        presence.activity(owner=True)
+        receive_wake.set()
+        media_wake.set()
+        send_wake.set()
+        event(b.room_id, "inbound")
+
+    poller = WeixinWorker(connection(), out.client,
+                          on_received=lambda ids: loop.call_soon_threadsafe(owner_received))
     media = MediaWorker(connection(), max_file_bytes=config.inbound_file_bytes)
     direct = NotificationDispatch(connection(), out.client)
 
@@ -120,24 +160,69 @@ async def service_loop(root, config, s, stack):
                 pending_room_event = True
             wake.set()
 
+    last_heartbeat = None
+    card_refresh_pending = False
+
+    def signal_event(room, kind, payload):
+        nonlocal last_heartbeat, card_refresh_pending
+        if room != reader.b.room_id:
+            return
+        message = payload.get("message")
+        message = message if isinstance(message, dict) else {}
+        if kind == "calpico-is-responding-heartbeat":
+            source = payload.get("source")
+            if not isinstance(source, dict) or source.get("account_user_id") not in reader.b.dot_members:
+                return
+            now = time.monotonic()
+            previous = s.get("probe_heartbeat", {})
+            fields = sorted({"room_id", "source", "timestamp", "typing"}.intersection(payload))
+            fields.append("source.account_user_id")
+            if "role" in source:
+                fields.append("source.role")
+            s.put("probe_heartbeat", {
+                "count": previous.get("count", 0) + 1, "fields": fields,
+                "interval_seconds": None if last_heartbeat is None else now - last_heartbeat,
+            })
+            last_heartbeat = now
+            stamp = timestamp_of(payload, "timestamp")
+            server_now = s.clock() + (getattr(dot, "clock_offset", None) or 0)
+            ttl = 10 if stamp is None else min(10, stamp + 10 - server_now)
+            if payload.get("typing") is False or ttl <= 0:
+                presence.stop(presence.source)
+            else:
+                presence.activity(ttl=ttl)
+        elif kind == "calpico-message-add" and message.get("account_user_id") in reader.b.dot_members:
+            presence.stop(message.get("id"))
+        elif kind == "calpico-message-task-associated" or (
+            kind == "calpico-message-update"
+            and ("linked_tasks" in payload or "linked_tasks" in message or (
+                isinstance(message.get("content"), dict) and "linked_tasks" in message["content"]
+            ))
+        ):
+            card_refresh_pending = True
+            cards_wake.set()
+
     live = DotLive(dot, event, resync)
+    live.on_signal = signal_event
 
     def fault(code):
+        if code == "auth_required":
+            alerts.update(s, "dot_login", True)
+        elif code == "dot_unavailable":
+            alerts.update(s, "dot_poll", True)
         if s.get("dot_error") != code:
             with s._transaction():
                 s.put("dot_error", code)
                 s.event(code)
-                if code in ("auth_required", "account_changed", "dot_protocol_changed"):
+                if code in ("account_changed", "dot_protocol_changed"):
                     s.notice(
                         "dot-error:" + code + ":" + str(int(s.clock())),
-                        "DOT 需要重新登录，请运行 wechat2dot login。"
-                        if code == "auth_required"
-                        else "DOT 接口或房间绑定发生变化，房间收发已暂停，请查看 status。",
+                        "DOT 接口或房间绑定发生变化，房间收发已暂停，请查看 status。",
                     )
 
     async def room_loop():
         nonlocal force, checked_room, retry_until, last_sweep, last_active
-        nonlocal pending_room_event
+        nonlocal pending_room_event, card_refresh_pending
         failures = 0
         while not stop.is_set():
             wake.clear()
@@ -153,7 +238,17 @@ async def service_loop(root, config, s, stack):
                 force = False
                 previous_head = s.get("head")
                 await reader.read(full=sweep)
+                if not checked_room:
+                    receive_wake.set()
+                    cards_wake.set()
                 checked_room = True
+                if card_refresh_pending or s.db.execute("SELECT 1 FROM native_cards WHERE stage='new' LIMIT 1").fetchone():
+                    cards_wake.set()
+                    card_refresh_pending = False
+                offset = getattr(dot, "clock_offset", None)
+                if offset is not None:
+                    s.put("dot_clock_offset", offset)
+                    s.put("dot_clock_samples", len(dot.clock_samples))
                 head_changed = s.get("head") != previous_head
                 if head_changed:
                     last_active = time.monotonic()
@@ -164,16 +259,26 @@ async def service_loop(root, config, s, stack):
                     "protocol_stop"
                 ):
                     s.put("dot_error", None)
+                    alerts.update(s, "dot_login", False)
+                    alerts.update(s, "dot_poll", False)
                 if s.get("protocol_stop"):
                     return
                 retry_until = 0
                 failures = 0
                 waiting = s.db.execute(
-                    "SELECT 1 FROM native_seen WHERE state IN ('observing','streaming') LIMIT 1"
+                    """SELECT id,state,observed FROM native_seen WHERE state IN ('observing','streaming')
+                       ORDER BY observed LIMIT 1"""
                 ).fetchone()
+                if waiting:
+                    presence.activity(source=waiting["id"])
                 active_window = ROOM_ACTIVE_WINDOW if live.connected else 900
                 active = last_active is not None and time.monotonic() - last_active < active_window
-                delay = 2 if waiting or active else ROOM_IDLE_RECHECK
+                delay = 2 if active or waiting else ROOM_IDLE_RECHECK
+                due = s.db.execute("SELECT min(observed) FROM native_seen WHERE state='observing'").fetchone()[0]
+                if due is not None:
+                    # An old unsupported message can stay observing for 120 s.
+                    remaining = due + 1.2 - s.clock()
+                    delay = remaining if remaining > 0 else 1.2
                 if read_for_event and not head_changed and not waiting:
                     # The socket notification can precede visibility in the room read.
                     delay = 1
@@ -208,44 +313,63 @@ async def service_loop(root, config, s, stack):
             except asyncio.TimeoutError:
                 pass
 
+    async def worker_tick(action):
+        # These workers commit SQLite state on their own connection. Let an
+        # in-flight call finish after network cancellation before closing it.
+        task = asyncio.create_task(asyncio.to_thread(action))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
     async def wx_loop():
         while not stop.is_set():
             health["wx"] = time.monotonic()
-            success = await asyncio.to_thread(poller.poll_once)
+            success = await worker_tick(poller.poll_once)
             if success:
                 s.put("wx_ok", s.clock())
                 s.put("wx_error", None)
-                if s.get("wx_login_notified"):
-                    s.put("wx_login_notified", False)
+                alerts.update(s, "wx_poll", False)
+                alerts.update(s, "wx_login", False)
             else:
                 binding = s.get_binding()
                 code = (binding or {}).get("last_error") or "weixin_unavailable"
-                if s.get("wx_error") != code or (
-                    code == "auth_required" and not s.get("wx_login_notified")
-                ):
-                    s.event(code)
-                    if code == "auth_required" and sys.platform == "darwin":
-                        s.put("wx_login_notified", True)
+                auth_error = code == "auth_required"
+                report = alerts.update(s, "wx_login" if auth_error else "wx_poll", True)
+                if report and sys.platform == "darwin":
+                    try:
+                        text = "请重新扫码登录微信" if auth_error else "微信轮询已连续失败 10 分钟"
                         await asyncio.create_subprocess_exec(
-                            "/usr/bin/osascript",
-                            "-e",
-                            'display notification "请重新扫码登录微信" with title "wechat2dot"',
+                            "/usr/bin/osascript", "-e",
+                            f'display notification "{text}" with title "wechat2dot"',
                         )
+                    except OSError:
+                        s.event("desktop_notification_failed")
                 s.put("wx_error", code)
-            if poller.poll_added:
-                event(b.room_id, "inbound")
             await asyncio.sleep(0.2 if success else 5)
+
+    async def wait_event(trigger, seconds):
+        try:
+            async with asyncio.timeout(seconds):
+                await trigger.wait()
+        except TimeoutError:
+            pass
+
+    async def lifecycle(started):
+        try:
+            await asyncio.to_thread(out.client.notify_lifecycle, credentials, started=started)
+        except Exception:
+            s.event("notify_start_failed" if started else "notify_stop_failed")
 
     async def download_media():
         while not stop.is_set():
-            download = asyncio.create_task(asyncio.to_thread(media.tick))
-            try:
-                await asyncio.shield(download)
-            except asyncio.CancelledError:
-                # Shutdown cancels network I/O before waiting for SQLite state to settle.
-                await download
-                raise
-            await asyncio.sleep(0.4)
+            media_wake.clear()
+            progressed = await worker_tick(media.tick)
+            if progressed:
+                receive_wake.set()
+            else:
+                await wait_event(media_wake, 5)
 
     async def receive():
         if (
@@ -253,35 +377,32 @@ async def service_loop(root, config, s, stack):
             and retry_until <= time.monotonic()
             and not s.get("protocol_stop")
         ):
-            await inbox.tick(reader.read)
+            return await inbox.tick(reader.read)
         else:
             s.accept_incoming()
             await local_commands()
 
-    next_card = 0
-
     async def ship():
-        nonlocal next_card
+        worked = False
         if not s.get("protocol_stop") or s.db.execute(
             "SELECT 1 FROM native_out WHERE priority<1 AND state='queued'"
         ).fetchone():
-            await out.tick()
-        if not s.get("paused") and not s.get("closed_context"):
-            await asyncio.to_thread(direct.tick)
-        if (
-            time.monotonic() >= next_card
-            and checked_room
-            and not s.get("dot_error")
-            and not s.get("protocol_stop")
-        ):
-            next_card = time.monotonic() + 30
+            worked = await out.tick()
+        if not worked and not s.get("paused") and not s.get("closed_context"):
+            worked = await worker_tick(direct.tick)
+        return worked
+
+    async def cards():
+        if checked_room and not s.get("dot_error") and not s.get("protocol_stop"):
             await update_cards(s, dot, reader.b)
 
-    async def transfer(step):
+    async def transfer(step, trigger):
         nonlocal checked_room
         while not stop.is_set():
+            trigger.clear()
+            worked = False
             try:
-                await step()
+                worked = await step()
             except DotProtocolError:
                 fault("dot_protocol_changed")
                 s.put("protocol_stop", True)
@@ -295,7 +416,19 @@ async def service_loop(root, config, s, stack):
                 resync()
             except (DotError, AuthUnavailable, NetworkError):
                 await asyncio.sleep(3)
-            await asyncio.sleep(0.4)
+            if presence.started is not None and not presence_route():
+                presence.stop()
+            if worked and step == ship:
+                # Never let a wakeup bypass the minimum spacing between fragments.
+                await asyncio.sleep(0.1)
+            elif not worked:
+                delay = 1
+                if step == cards:
+                    running = s.db.execute(
+                        "SELECT 1 FROM native_cards WHERE stage IN ('new','running') LIMIT 1"
+                    ).fetchone()
+                    delay = 10 if running else 30
+                await wait_event(trigger, delay)
 
     async def local_commands():
         for row in (
@@ -303,7 +436,7 @@ async def service_loop(root, config, s, stack):
                                   WHERE i.state='queued' ORDER BY m.rowid""").fetchall()
         ):
             if row["text"].strip().lower() in (
-                "/ping",
+                "/ping", "/debug",
                 "/help",
                 "/status",
                 "/resume",
@@ -315,6 +448,7 @@ async def service_loop(root, config, s, stack):
         ping_due = 0
         while not stop.is_set():
             s.put("heartbeat", s.clock())
+            s.put("probe_runtime_tick", s.clock())
             s.put("socket", live.connected)
             if time.monotonic() - health["wx"] > 300 or (
                 not s.get("protocol_stop") and time.monotonic() - health["dot"] > 300
@@ -322,6 +456,8 @@ async def service_loop(root, config, s, stack):
                 raise RuntimeError("worker_watchdog")
             if time.monotonic() >= ping_due:
                 ping_due = time.monotonic() + 30
+                from .sync.delivery import expire
+                expire(s)
                 await keep.tick()
                 s.db.execute("DELETE FROM native_direct WHERE at<?", (s.clock() - 600,))
             atomic_file(
@@ -330,7 +466,6 @@ async def service_loop(root, config, s, stack):
             )
             await asyncio.sleep(5)
 
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop.set)
@@ -341,8 +476,11 @@ async def service_loop(root, config, s, stack):
         asyncio.create_task(room_loop()),
         asyncio.create_task(wx_loop()),
         asyncio.create_task(download_media()),
-        asyncio.create_task(transfer(receive)),
-        asyncio.create_task(transfer(ship)),
+        asyncio.create_task(transfer(receive, receive_wake)),
+        asyncio.create_task(transfer(ship, send_wake)),
+        asyncio.create_task(transfer(cards, cards_wake)),
+        asyncio.create_task(presence.run()),
+        asyncio.create_task(lifecycle(True)),
         asyncio.create_task(housekeeping()),
         asyncio.create_task(live.run()),
     ]
@@ -357,14 +495,22 @@ async def service_loop(root, config, s, stack):
                 live_jobs.remove(task)
                 task.result()
     finally:
+        stop.set()
         out.client.cancel()
         cancel_all()
         for task in [waiter, *jobs]:
             task.cancel()
+        cleanup = asyncio.gather(presence.close(), lifecycle(False))
+        try:
+            await asyncio.wait_for(cleanup, 3)
+        except TimeoutError:
+            s.event("lifecycle_cleanup_timeout")
         await asyncio.gather(waiter, *jobs, return_exceptions=True)
+        s.on_enqueue = None
         await http.close()
         s.put("socket", False)
         s.put("heartbeat", 0)
+        s.put("probe_runtime_tick", 0)
         atomic_file(
             root / "status.json",
             json.dumps(s.status(config.window), ensure_ascii=False),

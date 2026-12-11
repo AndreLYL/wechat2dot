@@ -15,9 +15,12 @@ from wechat2dot.dot.client import (
     sender_of,
     timestamp_of,
 )
+from . import latency
 from .cards import approval_view, linked_tasks
 from .layout_blocks import layout_blocks
 from .layout_split import split_layout
+from .formatted_reply import display_math, filter_blocks
+from .probes import GrowthSamples
 from .store import CONTENT_STABILITY_SECONDS, digest, packed
 
 
@@ -94,8 +97,10 @@ def _legacy_parts(text):
 
 
 class RoomReader:
-    def __init__(self, store, client, binding):
+    def __init__(self, store, client, binding, *, inline_images=False):
         self.s, self.client, self.b = store, client, binding
+        self.inline_images = inline_images
+        self.growth = GrowthSamples()
         self.lock = asyncio.Lock()
 
     async def read(self, full=False):
@@ -201,6 +206,7 @@ class RoomReader:
                             (pending[0],),
                         )
                         s.event("source_message_removed", pending[0])
+                        self.growth.pending.pop(pending[0], None)
             if items:
                 s.put("head", items[-1]["id"])
             s.put("dot_ok", now)
@@ -209,6 +215,7 @@ class RoomReader:
     def observe(self, item, stamp, now, *, late_pending=False):
         s, mid = self.s, item["id"]
         text, files = message_text(item), attachments_of(item)
+        source_text = text
         approval = item["content"].get("elicitation")
         prompt = approval_view(approval) if approval else None
         tasks = linked_tasks(item)
@@ -226,6 +233,8 @@ class RoomReader:
                 if late_pending:
                     s.clear_late_file_candidate(mid)
                 return
+            for task in tasks:
+                s.db.execute("INSERT OR IGNORE INTO native_cards VALUES(?, 'new')", (task,))
             changed = row["digest"] != version
             if late_pending or (changed and files):
                 if s.observe_late_files(mid, stamp, files, now):
@@ -236,23 +245,32 @@ class RoomReader:
                     "UPDATE native_seen SET digest=? WHERE id=?", (version, mid)
                 )
             return
+        latency.measured(s, mid, stamp, timestamp_of(item, "updated_at"), now, in_progress(item),
+                         getattr(self.client, "clock_offset", None))
         state = "streaming" if in_progress(item) else "observing"
+        self.growth.observe(s, mid, source_text, state == "streaming")
         if not row:
             s.db.execute(
                 "INSERT INTO native_seen VALUES(?,?,?,?,?,?)",
                 (mid, stamp, version, now, now, state),
             )
-            return
-        if state == "streaming" or row["state"] != state or version != row["digest"]:
+        elif row["state"] != state or version != row["digest"]:
             s.db.execute(
                 "UPDATE native_seen SET digest=?,observed=?,state=? WHERE id=?",
                 (version, now, state, mid),
             )
+        if state == "streaming":
             return
-        if now - row["observed"] < CONTENT_STABILITY_SECONDS:
-            return
+        stable_reads = (row and row["state"] == state and version == row["digest"]
+                        and now - row["observed"] >= CONTENT_STABILITY_SECONDS)
+        if not stable_reads:
+            updated = timestamp_of(item, "updated_at")
+            offset = getattr(self.client, "clock_offset", None)
+            if (updated is None or offset is None or not math.isfinite(updated)
+                    or updated < stamp or now + offset - updated < 0.5):
+                return
         if not text and not files and not tasks:
-            if now - row["first_seen"] < 120:
+            if not row or now - row["first_seen"] < 120:
                 return
             text = "DOT 发来了一条暂不支持的消息，请到主对话查看。"
             s.event("empty_or_unsupported", mid)
@@ -272,8 +290,9 @@ class RoomReader:
             else None
         )
         parts = []
+        image_urls = [] if self.inline_images else None
         if text and not direct:
-            fragments = self._reply_parts(text, mid, approval)
+            fragments = self._reply_parts(text, mid, image_urls)
             parts.extend(("text", part) for part in fragments)
             s.db.execute(
                 "INSERT OR IGNORE INTO native_text(source,digest) VALUES(?,?)",
@@ -282,21 +301,24 @@ class RoomReader:
         if direct:
             s.event("direct_notification_matched", mid)
         parts.extend(("file", file) for file in files)
+        parts.extend(("inline_image", {"url": url}) for url in image_urls or ())
+        s.db.execute("UPDATE native_latency SET frozen=? WHERE source=?", (now, mid))
+        latency.debug_parts(s, parts, mid, now)
         for n, (kind, body) in enumerate(parts):
             s.enqueue(mid, n, stamp, kind, body)
         s.remember_outbound_files(mid, files)
         s.db.execute("UPDATE native_seen SET state='frozen' WHERE id=?", (mid,))
+        self.growth.pending.pop(mid, None)
 
-    def _reply_parts(self, text, mid, approval):
-        if approval:
-            return _legacy_parts(text)
+    def _reply_parts(self, text, mid, image_urls=None):
         try:
-            blocks = layout_blocks(text, render_links=_render_markdown_links)
-            fragments = split_layout(blocks, keep_together=_MARKDOWN_LINKS)
+            blocks = layout_blocks(display_math(text), render_links=_render_markdown_links,
+                                   image_urls=image_urls)
+            fragments = split_layout(filter_blocks(blocks, _MARKDOWN_LINKS), keep_together=_MARKDOWN_LINKS)
+            return [part for part in fragments if part.strip()]
         except Exception:
             # A local rendering error must not block this room or log private text.
-            fragments = []
-        if fragments:
-            return fragments
+            if image_urls is not None:
+                image_urls.clear()
         self.s.event("reply_layout_fallback", mid)
         return _legacy_parts(text)

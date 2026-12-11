@@ -17,6 +17,8 @@ from wechat_dot_bridge.store import Store
 from wechat2dot.dot.client import DotError, ident
 
 
+from . import delivery, push
+
 CONTENT_STABILITY_SECONDS = 1
 
 
@@ -109,6 +111,13 @@ class NativeStore(Store):
                 INSERT OR REPLACE INTO native_direct VALUES(new.id,new.text,CAST(strftime('%s','now') AS REAL));
             END;
         """)
+
+        self.db.executescript(delivery.SCHEMA)
+        self.db.executescript(push.SCHEMA)
+        self.on_enqueue = None
+
+    def observe_echoes(self, binding, messages):
+        delivery.echoes(self, binding, messages)
 
     def resume_session(self):
         # Native mode requires a fresh QR credential after Tencent rejects the session.
@@ -211,6 +220,9 @@ class NativeStore(Store):
             (key, source, part, stamp, kind, "null" if archived else packed(body),
              priority, "archived" if archived else "queued"),
         )
+        if not archived and self.on_enqueue:
+            self.on_enqueue()
+        self.db.execute("INSERT OR IGNORE INTO native_push_ready VALUES(?,?)", (key, self.clock()))
         return key
 
     def notice(self, source, text, priority=0):
@@ -491,7 +503,12 @@ class NativeStore(Store):
                     issues.append(self.get(key))
             if self.get("paused"):
                 issues.append("paused")
+            if self.db.execute("""SELECT 1 FROM native_out WHERE state='uncertain' UNION ALL
+                                  SELECT 1 FROM native_in WHERE state='uncertain' LIMIT 1""").fetchone():
+                issues.append("delivery_uncertain")
             return dict(
+                push_used=push.used(self, now),
+                push_budget=self.get("push_budget", 4),
                 healthy=not issues,
                 issues=issues,
                 online=online,

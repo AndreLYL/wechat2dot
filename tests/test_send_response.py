@@ -109,7 +109,7 @@ class SendResponseTests(unittest.TestCase):
             now += 1
             worker = WeixinWorker(restored, IlinkClient(clock=lambda: now))
             worker._notification_first = True
-            with self.network(200, b'{"ret":0}') as (second, _):
+            with self.network(200, b'{"ret":0,"message_id":"ok"}') as (second, _):
                 self.assertTrue(worker.send_once())
             self.assertIn(expected, b"".join(second.sent))
             self.assertIsNone(restored.claim_notification())
@@ -140,23 +140,22 @@ class SendResponseTests(unittest.TestCase):
             store.clock = lambda: now
             notice = store.queue_reply(mid, "x" * 4400)
             worker = WeixinWorker(store)
-            with self.network(200, b""):
+            with self.network(200, b'{"message_id":"first"}'):
                 self.assertTrue(worker.send_once())
             with self.network(429, b"") as (rejected, _):
                 self.assertTrue(worker.send_once())
             part_id = (notice["reply_id"] + "_part_1").encode()
             self.assertIn(part_id, b"".join(rejected.sent))
             now += 30
-            with self.network(200, b"") as (accepted, _):
+            with self.network(200, b'{"message_id":"second"}') as (accepted, _):
                 self.assertTrue(worker.send_once())
             self.assertIn(part_id, b"".join(accepted.sent))
             self.assertEqual(store.send_status(mid)["parts_accepted"], 2)
 
-    def test_empty_and_whitespace_http_200_are_accepted_without_resending(self):
-        # cc-connect dfad194 client.go:175 accepts TrimSpace(raw)==empty.
+    def test_empty_and_whitespace_http_200_are_uncertain_without_resending(self):
         for body in (b'', b' \t\r\n ', b'{"ret":0}'):
             with self.subTest(body=body):
-                self.check_send(200, body, 'accepted')
+                self.check_send(200, body, 'uncertain', 'missing_message_id')
 
     def test_non_200_responses_keep_existing_fixed_outcomes(self):
         for status, expected, error in (

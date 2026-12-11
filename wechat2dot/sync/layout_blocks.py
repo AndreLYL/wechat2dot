@@ -118,8 +118,10 @@ def _capture_links(rule, is_image=False):
                     token.children, state.md.options, state.env
                 )
                 label_text = _CAPTION_SPECIAL.sub(lambda match: "\\" + match[0], plain)
-            if label:
+            if label or (is_image and title):
                 target = scan.reference_targets.get(label, target)
+                if is_image:
+                    label_text = label_text or "图片"
                 replacement = _inline_link(label_text, target, "" if is_image else title)
             else:
                 destination = state.src[label_end + 1 : state.pos]
@@ -127,7 +129,7 @@ def _capture_links(rule, is_image=False):
         else:
             replacement = None
         if replacement:
-            if is_image:
+            if is_image and title.strip() != label_text.strip():
                 replacement += _caption(title)
             scan.add(start, state.pos, replacement, label)
         return matched
@@ -366,11 +368,21 @@ def _footnotes(roots, lines):
     }
 
 
-def layout_blocks(text, *, render_links):
+def layout_blocks(text, *, render_links, image_urls=None):
     """Return source-ordered blocks with their original Markdown spacing."""
     lines = _SOURCE_LINES.findall(text)
     env = {}
     tokens = _MARKDOWN.parse(text, env)
+    if image_urls is not None:
+        from .inline_images import MAX_IMAGES
+
+        for token in _inline_tokens(tokens):
+            if token.type == "image":
+                url = token.attrGet("src") or ""
+                if url.lower().startswith("https://") and url not in image_urls:
+                    image_urls.append(url)
+                    if len(image_urls) >= MAX_IMAGES:
+                        break
     reference_targets = _reference_targets(lines, env)
     source_references = Counter(
         token.meta["label"]

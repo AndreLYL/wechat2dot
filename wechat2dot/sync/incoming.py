@@ -53,7 +53,7 @@ class Incoming:
                 await self.approve(mid, name, pieces[1])
             return True
         if len(pieces) != 1 or name not in (
-            "/status",
+            "/status", "/debug",
             "/pause",
             "/resume",
             "/help",
@@ -66,8 +66,13 @@ class Incoming:
             notices = {
                 "/pause": "已暂停房间同步。",
                 "/resume": "已恢复房间同步。",
-                "/help": "/status 查看状态，/pause 暂停，/resume 恢复，/ping 刷新连接。审批请按卡片上的命令操作。",
+                "/help": "/debug 切换耗时显示，/status 查看状态，/pause 暂停，/resume 恢复，/ping 刷新连接。审批请按卡片上的命令操作。",
             }
+            if name == "/debug":
+                enabled = not self.s.get("debug", False)
+                self.s.put("debug", enabled)
+                from .latency import first_receipt_summary
+                notices[name] = ("回复耗时显示已开启。" if enabled else "回复耗时显示已关闭。") + "\n" + first_receipt_summary(self.s.db)
             if name == "/status":
                 from wechat2dot.status import render
 
@@ -157,7 +162,7 @@ class Incoming:
         row = rows[0]
         for candidate in rows:
             if candidate["state"] == "queued" and candidate["text"].strip().lower() in (
-                "/status",
+                "/status", "/debug",
                 "/help",
                 "/ping",
                 "/resume",
