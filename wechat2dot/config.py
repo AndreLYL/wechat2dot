@@ -47,6 +47,7 @@ class Config:
     legacy_state: str = ""
     credentials: str = "file" if Path("/.dockerenv").exists() else "keyring"
     inbound_file_mib: int = DEFAULT_INBOUND_FILE_MIB
+    backlog_policy: str = "replay"
 
     @property
     def inbound_file_bytes(self) -> int:
@@ -55,6 +56,7 @@ class Config:
     def validate(self):
         if (
             self.mode not in ("native", "official")
+            or self.backlog_policy not in ("replay", "archive")
             or self.dns not in ("system", "google")
             or self.credentials not in ("file", "keyring")
         ):
@@ -79,6 +81,8 @@ class Config:
         if self.inbound_file_mib == DEFAULT_INBOUND_FILE_MIB:
             # Older releases reject options they do not recognize.
             del settings["inbound_file_mib"]
+        if self.backlog_policy == "replay":
+            del settings["backlog_policy"]
         atomic_file(
             root / "config.toml",
             "".join(

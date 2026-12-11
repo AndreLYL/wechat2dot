@@ -1,7 +1,7 @@
 services:
   bridge:
     build: .
-    image: ghcr.io/andrelyl/wechat2dot:2.0.0a3
+    image: ghcr.io/andrelyl/wechat2dot:2.0.0a4
     init: true
     user: "10001:10001"
     restart: unless-stopped

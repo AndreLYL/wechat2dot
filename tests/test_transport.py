@@ -14,7 +14,7 @@ from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.net_transport import NetworkFailure, NetworkResponse
 from wechat_dot_bridge.store import Store
 from wechat_dot_bridge.transport import (
-    IlinkClient, MAX_RESPONSE_BYTES, WeixinWorker,
+    IlinkClient, MAX_RESPONSE_BYTES, TransientPreSendError, WeixinWorker,
     _endpoint, _normalize_message, _resolve_public, load_existing_binding,
 )
 
@@ -76,6 +76,13 @@ class NetworkSafetyTests(unittest.TestCase):
             with self.subTest(url=bad), self.assertRaises(BridgeError) as caught:
                 _endpoint(bad)
             self.assertEqual(str(caught.exception), "endpoint_rejected")
+
+    def test_only_temporary_system_resolution_failure_is_fast_retryable(self):
+        for code, transient in ((socket.EAI_AGAIN, True), (socket.EAI_NONAME, False)):
+            with self.subTest(code=code), patch("socket.getaddrinfo", side_effect=socket.gaierror(code, "fixture")):
+                with self.assertRaisesRegex(BridgeError, "^dns_rejected$") as caught:
+                    _resolve_public("ilinkai.weixin.qq.com")
+                self.assertEqual(isinstance(caught.exception, TransientPreSendError), transient)
 
     def test_dns_rejects_private_or_mixed_answers(self):
         def answer(ip):

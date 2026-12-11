@@ -142,6 +142,77 @@ class SharedDNSTransportTests(unittest.TestCase):
                 self.assertIn(b'Bearer fixture-private-token', application)
             dns.assert_not_called()
 
+    def test_poll_warms_send_cache_until_shortest_ttl(self):
+        transport.configure_network('google')
+        host = 'ilinkai.weixin.qq.com'
+        binding = dict(id='fixture', owner='me', token='fixture-token')
+        reply = dict(peer='me', text='fixture', client_id='fixture-id', context_token='fixture-context')
+        for alias_ttl, lifetime in ((3, 3), (600, 60)):
+            records = [{'type': 5, 'data': 'alias.example.net.', 'TTL': alias_ttl},
+                       {'type': 1, 'data': self.IP, 'TTL': 600}]
+            client = transport.IlinkClient()
+            answer = self.response(200, self.answer(records))
+            ack = self.response(200, b'{}')
+            with self.subTest(ttl=alias_ttl), self.network([answer, ack, ack, answer, ack]) as (_, _, names, _, _), \
+                    patch('time.monotonic', return_value=1000) as clock:
+                client.poll(binding)
+                clock.return_value += lifetime - 0.1
+                client.send(binding, reply)
+                clock.return_value += 0.1
+                client.send(binding, reply)
+                self.assertEqual(names, ['dns.google', host, host, 'dns.google', host])
+
+    def test_ilink_cache_is_per_host_and_requires_positive_ttl(self):
+        transport.configure_network('google')
+        host = 'ilinkai.weixin.qq.com'
+        other = 'other.weixin.qq.com'
+        for ttl in (None, True, 0, -1):
+            record = {'type': 1, 'data': self.IP}
+            if ttl is not None:
+                record['TTL'] = ttl
+            answer = self.response(200, self.answer([record]))
+            client = transport.IlinkClient()
+            with self.subTest(ttl=ttl), self.network([answer, answer]) as (_, _, names, _, _):
+                self.assertEqual(client._address(host), self.IP)
+                self.assertEqual(client._address(host), self.IP)
+                self.assertEqual(names, ['dns.google', 'dns.google'])
+
+        answer = self.response(200, self.answer([dict(type=1, data=self.IP, TTL=60)]))
+        blocked = self.response(200, self.answer([dict(type=1, data='198.18.0.1', TTL=60)]))
+        client = transport.IlinkClient()
+        with self.network([answer, blocked, answer]) as (_, _, names, _, _):
+            self.assertEqual(client._address(host), self.IP)
+            with self.assertRaisesRegex(BridgeError, '^dns_rejected$') as raised:
+                client._address(other)
+            self.assertNotIsInstance(raised.exception, transport.TransientPreSendError)
+            self.assertEqual(client._address(other), self.IP)
+            self.assertEqual(names, ['dns.google'] * 3)
+
+    def test_transport_marks_only_proven_transient_pre_send_failures(self):
+        transport.configure_network('google')
+        binding = dict(id='fixture', owner='me', token='fixture-token')
+        reply = dict(peer='me', text='fixture', client_id='id', context_token='context')
+        answer = self.response(200, self.answer([dict(type=1, data=self.IP, TTL=60)]))
+        client = transport.IlinkClient()
+        with patch.object(net, 'request', side_effect=net.NetworkFailure('network', phase='tls')):
+            with self.assertRaisesRegex(transport.TransientPreSendError, '^dns_rejected$'):
+                client.send(binding, reply)
+        with self.network([answer]):
+            client._address('ilinkai.weixin.qq.com')
+        failure = net.NetworkFailure('network', phase='connect')
+        with patch.object(net.PinnedRequest, 'execute', side_effect=failure):
+            with self.assertRaises(transport.TransientPreSendError):
+                client.send(binding, reply)
+        with self.network([answer, self.response(200, b'{}')]) as (_, _, names, _, _):
+            client.send(binding, reply)
+            self.assertEqual(names, ['dns.google', 'ilinkai.weixin.qq.com'])
+        for phase in ('request_write', 'response_read', None):
+            with self.subTest(phase=phase), patch.object(net.PinnedRequest, 'execute',
+                    side_effect=net.NetworkFailure('timeout', phase=phase)):
+                with self.assertRaisesRegex(BridgeError, '^network_timeout$') as raised:
+                    client.send(binding, reply)
+                self.assertNotIsInstance(raised.exception, transport.TransientPreSendError)
+
     def test_weixin_mixed_public_and_fake_ip_doh_answer_rejected_before_login(self):
         transport.configure_network('google')
         records = [{'type':1,'data':self.IP}, {'type':1,'data':'198.18.2.144'}]

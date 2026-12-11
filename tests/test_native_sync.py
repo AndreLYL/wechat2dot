@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -13,9 +14,10 @@ from wechat2dot.keepalive import Keepalive
 from wechat2dot.sync.cards import approval_view, update_cards
 from wechat2dot.sync.incoming import Incoming
 from wechat2dot.sync.room import RoomReader, weixin_text
-from wechat2dot.sync.store import NativeStore
+from wechat2dot.sync.store import NativeStore, digest
 from wechat2dot.weixin import Outgoing, NotificationDispatch
 from wechat_dot_bridge.errors import BridgeError
+from wechat_dot_bridge.transport import TransientPreSendError
 
 B = Binding("account", "dot", "room", ("agent",), ("owner",), "test")
 CODEX_URI = "codex://threads/00000000-0000-4000-8000-000000000001"
@@ -667,6 +669,167 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.inbound("/ping", "fresh3", "context3")
         await self.out.tick()
         self.assertIn("超过保留期 1 条", self.wx.calls[-1]["text"])
+
+    async def test_archive_spares_new_replies_across_recovery_and_restart(self):
+        self.out.backlog_policy = "archive"
+        self.now += 86401
+        for n in range(40):
+            self.add(f"backlog-{n}", f"old {n}")
+        await self.stable()
+        self.assertFalse(await self.out.tick())
+        # Room items can become visible either side of the sender's next tick.
+        album = self.add("album", "old album")
+        stale = self.add("still-streaming", "draft", status="streaming")
+        self.now += 1
+        self.inbound("/ping", "first-fresh", "context2")
+        self.add("new", "fresh reply")
+        self.now += 1
+        self.inbound("/ping", "second-fresh", "context3")
+        await self.stable()
+        self.assertTrue(await self.out.tick())
+        self.assertEqual([m["text"] for m in self.wx.calls], ["fresh reply"])
+        self.assertEqual(self.s.status()["outbox"], {"archived": 41, "accepted": 1})
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.out.backlog_policy = "archive"
+        stale["status"] = "completed"
+        album["content"]["attachments"] = [{"type": "file", "file_id": "late"}]
+        await self.stable()
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"archived": 43, "accepted": 1})
+        self.assertEqual(self.s.db.execute(
+            "SELECT count(*) FROM native_out WHERE state='archived' AND body!='null'"
+        ).fetchone()[0], 0)
+        self.assertEqual(len(self.wx.calls), 1)
+
+    async def test_archive_after_rejection_preserves_receipts_and_shared_retry(self):
+        self.out.backlog_policy = "archive"
+        album = self.add("album", "caption")
+        album["content"]["attachments"] = [
+            {"type": "file", "file_id": name} for name in ("first", "second")
+        ]
+        await self.stable()
+        self.assertTrue(await self.out.tick())
+        self.wx.result = BridgeError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.wx.result = {"ret": -2}
+        self.now += 3700
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"],
+                         {"accepted": 1, "uncertain": 1, "waiting_context": 1})
+        self.inbound("/ping", "fresh", "context2")
+        self.add("new", "fresh reply")
+        await self.stable()
+        self.wx.result = BridgeError("http_rate_limited")
+        self.wx.result.retry_delay = 91
+        self.assertTrue(await self.out.tick())
+        self.inbound("/ping", "newer", "context3")
+        self.assertFalse(await self.out.tick())
+        self.now += 92
+        self.wx.result = {}
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["text"], "fresh reply")
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"],
+                         {"accepted": 2, "uncertain": 1, "archived": 1})
+        self.assertEqual(len(self.s.status()["pending_review"]), 1)
+
+    async def test_archive_upgrades_a3_waiting_rows_and_can_return_to_replay(self):
+        self.s.enqueue("legacy", 0, self.now, "text", "old")
+        self.s.db.execute("UPDATE native_out SET state='waiting_context'")
+        self.s.put("closed_context", digest("context1"))  # a3 stored only this digest
+        self.s.close()
+        self.open()
+        self.out.backlog_policy = "archive"
+        self.inbound("/ping", "renew", "new")
+        self.s.enqueue("fresh", 0, self.now, "text", "first reply")
+        self.now += 1
+        self.inbound("/ping", "renew-again", "newer")
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["text"], "first reply")
+        self.out.backlog_policy = "replay"
+        self.now += 86401
+        self.s.enqueue("replay", 0, self.now, "text", "later backlog")
+        self.assertFalse(await self.out.tick())
+        self.inbound("/ping", "another-window", "newest")
+        while await self.out.tick():
+            pass
+        self.assertEqual(self.wx.calls[-1]["text"], "later backlog")
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 3, "archived": 1})
+
+    async def test_rejected_send_overlaps_owner_refresh(self):
+        self.out.backlog_policy = "archive"
+        self.now += 3700
+        self.s.enqueue("album", 0, self.now, "text", "old")
+
+        def refresh_while_sending(binding, reply):
+            with closing(NativeStore(self.path, clock=lambda: self.now)) as poller:
+                poller.ingest("wx", [dict(source_id="renew", peer="me", text="/ping",
+                                          created_at=self.now, context_token="new")], "renew")
+                # All three parts share one clock tick across the context change.
+                poller.enqueue("album", 1, self.now, "text", "old continuation")
+                poller.enqueue("fresh", 0, self.now, "text", "new reply")
+            return {"ret": -2}
+
+        with patch.object(self.wx, "send", side_effect=refresh_while_sending):
+            self.assertTrue(await self.out.tick())
+        self.assertTrue(await self.out.tick())
+        self.assertEqual([m["text"] for m in self.wx.calls], ["new reply"])
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 1, "archived": 2})
+
+    async def test_paused_catchup_allows_status_before_resume(self):
+        self.now += 86401
+        self.add("backlog", "while away")
+        await self.stable()
+        self.assertFalse(await self.out.tick())
+        self.s.put("paused", True)
+        self.inbound("/status", "owner-status", "fresh")
+        await self.inbox.tick(self.reader.read)
+        self.assertTrue(await self.out.tick())
+        self.assertIn("距最近微信来信", self.wx.calls[-1]["text"])
+        self.assertFalse(await self.out.tick())
+        self.inbound("/resume", "owner-resume", "fresh")
+        await self.inbox.tick(self.reader.read)
+        while await self.out.tick():
+            pass
+        self.assertEqual(self.wx.calls[-1]["text"], "while away")
+
+    async def test_transient_dns_retry_survives_restart_and_sends_one_copy(self):
+        self.add("fast", "ordinary reply")
+        await self.stable()
+        self.wx.result = TransientPreSendError("dns_rejected")
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"queued": 1})
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.now += 0.9
+        self.assertFalse(await self.out.tick())
+        self.now += 0.11
+        self.wx.result = {}
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(len(self.wx.calls), 2)
+        self.assertEqual(self.wx.calls[0], self.wx.calls[1])
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 1})
+
+    async def test_only_one_fast_retry_and_no_retry_after_ambiguous_outcome(self):
+        self.add("interrupted", "ordinary reply")
+        await self.stable()
+        self.wx.result = TransientPreSendError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.now += 1
+        self.assertTrue(await self.out.tick())
+        self.now += 59
+        self.assertFalse(await self.out.tick())
+        self.now += 1
+        self.wx.result = BridgeError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.now += 120
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"uncertain": 1})
 
     async def test_rejection_by_age_and_real_rate_limit(self):
         self.add("retry", "hello")

@@ -5,7 +5,7 @@ import json
 
 from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.media import MediaWorker, safe_name
-from wechat_dot_bridge.transport import IlinkClient, WeixinWorker, _application_error
+from wechat_dot_bridge.transport import IlinkClient, TransientPreSendError, WeixinWorker, _application_error
 from wechat2dot.dot.http import FileTooLarge, FileUnavailable, NetworkError
 from wechat2dot.dot.client import AccountChanged, DotError, DotProtocolError
 from .sync.store import digest
@@ -13,15 +13,63 @@ from .sync.store import digest
 
 class Outgoing:
     def __init__(
-        self, store, dot, binding, window=86400, retention=7 * 86400, client=None
+        self, store, dot, binding, window=86400, retention=7 * 86400, client=None, *,
+        backlog_policy="replay",
     ):
         self.s, self.dot, self.b = store, dot, binding
         self.window, self.retention = window, retention
+        self.backlog_policy = backlog_policy
         self.client = client or IlinkClient()
 
     def route(self):
         owner = self.s._binding()
         return self.s._notification_context(owner)
+
+    def close_window(self, context, *, after_send=False):
+        s = self.s
+        token = digest(context["context_token"]) if context else "missing"
+        if s.get("closed_context") != token:
+            s.put("closed_context", token)
+            s.put("closed_route", context["context_id"] if context else None)
+        if after_send and self.backlog_policy == "archive":
+            current = self.route()
+            if current and current["context_token"] != context["context_token"]:
+                # The poller renewed the route during send. Classify queued rows
+                # at recovery so replies from the new window are not archived.
+                return
+        s.db.execute("UPDATE native_out SET state='waiting_context' WHERE state='queued'")
+
+    def archive_backlog(self, context):
+        s = self.s
+        # Several owner messages can arrive before the sender runs. Use the first
+        # usable new context so replies to the first message are still delivered.
+        # a3 stored only the token digest. Without an old route row, err on the
+        # side of delivering unclassified replies and archive known waiting rows.
+        first = s.db.execute(
+            """SELECT min(m.created_at) FROM messages m LEFT JOIN messages old ON old.id=?
+               WHERE m.account=? AND m.peer=?
+                 AND m.rowid>coalesce(old.rowid,0)
+                 AND m.context_token IS NOT NULL AND m.context_token IS NOT old.context_token
+                 AND m.created_at>=coalesce(old.created_at,0) AND m.created_at>?""",
+            (s.get("closed_route"), context["account"], context["peer"], s.clock() - self.window),
+        ).fetchone()[0]
+        cutoff = max(s.get("archive_before", 0), first or context["created_at"])
+        s.put("archive_before", cutoff)
+        s.db.execute(
+            """UPDATE native_out SET state='archived',body='null',retry=0
+               WHERE priority=1 AND (state='waiting_context' OR (state='queued' AND stamp<?))""",
+            (cutoff,),
+        )
+        s.db.execute(
+            """UPDATE native_out SET state='archived',body='null',retry=0
+               WHERE priority=1 AND state='queued' AND source IN
+                   (SELECT source FROM native_out WHERE state='archived')"""
+        )
+        # An unsent catch-up summary from a previous replay window is obsolete.
+        s.db.execute(
+            """UPDATE native_out SET state='expired',body='null'
+               WHERE priority=-1 AND state IN ('queued','waiting_context') AND source LIKE 'catchup:%'"""
+        )
 
     def refresh_window(self, context):
         s = self.s
@@ -30,11 +78,10 @@ class Outgoing:
         age = now - context["created_at"] if context else self.window
         closed = s.get("closed_context")
         if age >= self.window or closed == token:
-            s.put("closed_context", token)
-            s.db.execute(
-                "UPDATE native_out SET state='waiting_context' WHERE state='queued'"
-            )
+            self.close_window(context)
             return False
+        if closed and self.backlog_policy == "archive":
+            self.archive_backlog(context)
         if closed:
             count, first, last = (
                 s.db.execute("""SELECT count(DISTINCT source),min(stamp),max(stamp)
@@ -54,6 +101,7 @@ class Outgoing:
                 "UPDATE native_out SET state='queued',retry=0 WHERE state='waiting_context'"
             )
             s.put("closed_context", None)
+            s.put("closed_route", None)
             if count:
                 from datetime import datetime
 
@@ -82,25 +130,25 @@ class Outgoing:
                 or max(s.get("wx_retry", 0), binding.get("send_retry_at", 0)) > now
             ):
                 return False
+            paused = bool(s.get("paused"))
             row = s.db.execute(
                 """SELECT o.* FROM native_out o WHERE o.state='queued'
-                AND (o.priority<1 OR ?=0)
+                AND (o.priority<1 OR ?=0) AND (o.priority>=0 OR ?=0)
                 AND NOT EXISTS (SELECT 1 FROM native_out prev WHERE prev.source=o.source
                     AND prev.part<o.part AND prev.state IN ('queued','sending','waiting_context'))
                 ORDER BY o.priority,o.stamp,o.source,o.part LIMIT 1""",
-                (int(bool(s.get("paused") or s.get("protocol_stop"))),),
+                (paused or bool(s.get("protocol_stop")), paused),
             ).fetchone()
             if not row or row["retry"] > now:
                 return False
             if (
                 row["priority"] == 1
                 and s.db.execute(
-                    """SELECT 1 FROM native_seen WHERE state IN ('observing','streaming') AND stamp<? LIMIT 1""",
-                    (row["stamp"],),
+                    """SELECT 1 FROM native_seen WHERE state IN ('observing','streaming')
+                       AND stamp>=? AND stamp<? LIMIT 1""",
+                    (s.get("archive_before", 0), row["stamp"]),
                 ).fetchone()
             ):
-                return False
-            if s.get("paused") and row["source"].startswith("catchup:"):
                 return False
             if row["kind"] == "text" and row["part"] == 0 and row["priority"] == 1:
                 text_record = s.db.execute(
@@ -173,12 +221,14 @@ class Outgoing:
             ).rowcount
             if not changed:
                 return False
+        transient_pre_send = False
         delay, http, ret = 0, None, None
         try:
             response = await asyncio.to_thread(self.client.send, binding, reply)
             error = _application_error(response, sendmessage=True)
             http, ret = 200, response.get("ret", response.get("errcode"))
         except BridgeError as e:
+            transient_pre_send = isinstance(e, TransientPreSendError)
             error = e.code
             http, delay = getattr(e, "http_status", None), getattr(e, "retry_delay", 0)
         age = max(0, now - ctx["created_at"])
@@ -190,10 +240,11 @@ class Outgoing:
                 error == "possible_context_expired" and (age > 3600 or row["attempts"] >= 2)
             ):
                 state = "waiting_context"
-                s.put("closed_context", digest(ctx["context_token"]))
-                s.db.execute(
-                    "UPDATE native_out SET state='waiting_context' WHERE state='queued'"
-                )
+                self.close_window(ctx, after_send=True)
+            elif transient_pre_send:
+                state = "queued" if row["attempts"] < 2 else "failed"
+                if state == "queued":
+                    retry = s.clock() + (1 if row["attempts"] == 0 else 60)
             elif error in (
                 "http_rate_limited",
                 "rate_limited",
