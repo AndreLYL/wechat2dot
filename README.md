@@ -12,7 +12,7 @@
 
 ## 第一次使用
 
-**2.0.0a3 是预发布版。** macOS / Linux 可从终端直接安装：
+**2.0.0a4 是预发布版。** macOS / Linux 可从终端直接安装：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AndreLYL/wechat2dot/main/install.sh | sh
@@ -47,16 +47,16 @@ Invoke-WebRequest 'https://raw.githubusercontent.com/AndreLYL/wechat2dot/main/in
 
 在 iPhone 微信中已实测宽表展开和代码块复制，复制的代码保留换行、缩进和字面符号。
 
-此功能已在 `main` 源码版提供。上面的安装脚本使用 GitHub Release 的固定版本。体验源码版可使用上表中的 `uv run --frozen wechat2dot setup`。
-
 ## 微信暂时收不到时
 
-先运行 `wechat2dot status`。看到 `waiting_context`，在机器人会话里发 `/ping` 即可刷新；机器人会先发积压摘要，再按顺序补发保留期内的内容。`/ping` 本身没有文字回执。看到 `uncertain`，请先核对用同一标记发送的那条消息。桥接保留这次记录，避免自动发送第二份。
+先运行 `wechat2dot status`。看到 `waiting_context`，在机器人会话里发 `/ping` 即可刷新；默认会先发积压摘要，再按顺序补发保留期内的内容。`/ping` 本身没有文字回执。看到 `uncertain`，请先核对用同一标记发送的那条消息。桥接保留这次记录，避免自动发送第二份。
+
+希望恢复后优先收到新回复，可以在原生配置中设置 `backlog_policy = "archive"` 并重启服务。旧回复和附件可回 DOT 主对话查看。[积压处理设置](docs/NATIVE.md#微信恢复后的积压处理)
 
 Mac 自动保活会请求辅助功能权限，只在微信已运行、电脑空闲且屏幕解锁时向已绑定的机器人发 `/ping`。可以用 `setup --no-auto-ping` 关闭。其他平台也支持来信后补发。[状态、窗口与恢复](docs/NATIVE.md)
 
 ## 账号与隐私
 
-原生模式使用 ChatGPT 的非公开房间接口及设备码登录。用户授权的登录凭据权限大于单个房间，接口或使用条款可能变化。桥接固定到你选择的账号和主房间，凭据默认存于系统钥匙串；Docker 使用私有卷。待发消息和附件存放在本机私有数据目录。希望使用 MCP Events 和私人 Tunnel 的用户可选择官方模式。[官方模式接入](docs/GETTING_STARTED.md)
+原生模式使用 ChatGPT 的非公开房间接口及设备码登录。用户授权的登录凭据权限大于单个房间，接口或使用条款可能变化。桥接固定到你选择的账号和主房间，凭据默认存于系统钥匙串；Docker 使用私有卷。待发消息和附件存放在本机私有数据目录。只希望微信收到针对微信来信的答复时，可选用 MCP Events 和私人 Tunnel 的官方模式，按微信消息 ID 回复。每个微信绑定只运行一个收信服务。[官方模式接入](docs/GETTING_STARTED.md)
 
 采用 MIT 许可证。微信协议、原生房间协议和可选编解码器的来源见[第三方声明](NOTICE.txt)。

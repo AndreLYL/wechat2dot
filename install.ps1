@@ -7,7 +7,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     } finally { Remove-Item -LiteralPath $tempInstaller -ErrorAction SilentlyContinue }
     $env:Path = (Join-Path $env:USERPROFILE '.local\bin') + ';' + $env:Path
 }
-$package = 'https://github.com/AndreLYL/wechat2dot/releases/download/v2.0.0a3/wechat2dot-2.0.0a3-py3-none-any.whl'
+$package = 'https://github.com/AndreLYL/wechat2dot/releases/download/v2.0.0a4/wechat2dot-2.0.0a4-py3-none-any.whl'
 if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'wechat2dot/dot'))) { $package = $PSScriptRoot }
 & uv tool install --upgrade $package
 if ($LASTEXITCODE) { exit $LASTEXITCODE }

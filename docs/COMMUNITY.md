@@ -12,10 +12,10 @@
 
 <img src="assets/wechat-group.png" alt="AI Native 交流群邀请二维码 / AI Native WeChat group invitation QR code" width="240">
 
-**当前二维码有效期：2026 年 12 月 12 日前。** 微信群二维码有有效期；如已过期，请稍后返回本页查看更新。
+**当前二维码有效期：2026 年 12 月 18 日前。** 微信群二维码有有效期；如已过期，请稍后返回本页查看更新。
 
 加入群聊完全自愿。请勿公开账号凭据、Token、二维码登录凭证或未经脱敏的日志。可复现的 Bug 和功能需求建议提交到 GitHub Issues，便于公开跟踪。
 
 The AI Native community welcomes anyone interested in wechat2dot, Personal Agents, MCP integrations, and AI automation. Participation is optional. Scan the invitation QR code using WeChat to join.
 
-**Current invitation expires before December 12, 2026.** If the code has expired, check this page again for an updated invitation. Please use GitHub Issues for reproducible bugs and feature requests, and never share credentials, login QR codes, tokens or unredacted logs.
+**Current invitation expires before December 18, 2026.** If the code has expired, check this page again for an updated invitation. Please use GitHub Issues for reproducible bugs and feature requests, and never share credentials, login QR codes, tokens or unredacted logs.

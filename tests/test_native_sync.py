@@ -795,6 +795,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         while await self.out.tick():
             pass
         self.assertEqual(self.wx.calls[-1]["text"], "while away")
+
     async def test_transient_dns_retry_survives_restart_and_sends_one_copy(self):
         self.add("fast", "ordinary reply")
         await self.stable()
