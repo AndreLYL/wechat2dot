@@ -54,7 +54,7 @@ class Config:
     inline_images: bool = False
     stream_blocks: bool = False
     reply_window_seconds: int = 600
-    push_budget: int = 4
+    push_budget: int | None = None
     channel_version: str = DEFAULT_CHANNEL_VERSION
 
     @property
@@ -79,7 +79,7 @@ class Config:
             or not 1 <= self.inbound_file_mib <= 64
         ):
             raise ValueError("invalid_inbound_file_mib")
-        if type(self.push_budget) is not int or self.push_budget < 0:
+        if self.push_budget is not None and (type(self.push_budget) is not int or self.push_budget < 0):
             raise ValueError("invalid_push_budget")
         import re
 

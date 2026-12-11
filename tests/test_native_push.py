@@ -64,6 +64,33 @@ class PushTests(unittest.IsolatedAsyncioTestCase):
                 return
         self.fail("sender failed to idle")
 
+    async def test_default_allows_more_than_four_then_honors_wechat_rejection(self):
+        from wechat2dot.config import Config
+        from wechat2dot.status import render
+        from wechat2dot.weixin import NotificationDispatch
+
+        self.assertIsNone(Config().validate().push_budget)
+        self.out = Outgoing(self.s, None, None, client=self)
+        self.now += 601
+        for index in range(5):
+            self.enqueue(f"push-{index}")
+            self.now += 4
+            await self.drain()
+        self.s.configure_notifications(enabled=True)
+        self.s.queue_notification("notice", "notice-key", self.now + 300)
+        direct = NotificationDispatch(self.s, self)
+        self.assertTrue(direct.tick())
+        self.assertEqual(self.calls, [*(f"push-{i}" for i in range(5)), "notice"])
+        self.assertIn("6（未设本地上限）", render(self.s.status()))
+        self.result = {"ret": -2}
+        self.enqueue("last")
+        self.now += 4
+        await self.drain()
+        self.now += 120
+        await self.drain()
+        self.assertEqual(self.calls.count("last"), 1)
+        self.assertEqual(self.s.status()["outbox"]["waiting_context"], 1)
+
     async def test_classify_and_merge(self):
         self.enqueue("old", age=1)
         self.now += 3

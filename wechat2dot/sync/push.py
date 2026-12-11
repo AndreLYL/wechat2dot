@@ -57,6 +57,10 @@ def used(store, now):
     ).fetchone()[0]
 
 
+def remaining_budget(store, budget, now):
+    return None if budget is None else max(0, budget - used(store, now))
+
+
 class PushQueue:
     def __init__(self, store, reply_window_seconds, budget):
         self.s = store
@@ -136,8 +140,8 @@ class PushQueue:
             return [row]
         route = ctx["context_id"]
         summary = s.get("push_summary") or [None]
-        remaining = self.budget - used(s, now)
-        if remaining <= 0 or s.get("push_limited_route") == route:
+        remaining = remaining_budget(s, self.budget, now)
+        if remaining == 0 or s.get("push_limited_route") == route:
             self.hold([row], route)
             return []
         if row["id"] == summary[0]:
@@ -296,10 +300,10 @@ def reserve_notification(store, claim):
         or now - ctx["created_at"] > store.get("reply_window_seconds", 600)
         or (row["created_at"] < ctx["created_at"] and not (held and held[0] != route))
     )
-    remaining = store.get("push_budget", 4) - used(store, now)
+    remaining = remaining_budget(store, store.get("push_budget"), now)
     if push and (
         store.get("push_limited_route") == route
-        or remaining <= 0
+        or remaining == 0
         or (remaining == 1 and mid != summary[0])
     ):
         db.execute(

@@ -21,7 +21,7 @@ from .sync.push import PushQueue, refresh_notifications, reserve_notification
 class Outgoing:
     def __init__(
         self, store, dot, binding, window=86400, retention=7 * 86400, client=None, *,
-        backlog_policy="replay", reply_window_seconds=600, push_budget=4,
+        backlog_policy="replay", reply_window_seconds=600, push_budget=None,
     ):
         self.s, self.dot, self.b = store, dot, binding
         self.window, self.retention = window, retention

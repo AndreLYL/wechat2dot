@@ -20,7 +20,9 @@ def render(status):
     if out.get("uncertain"):
         message += "\n可能未送达，请到主对话查看。"
     if "push_used" in status:
-        message += f"\n今日已用推送 {status['push_used']}/{status['push_budget']}"
+        budget = status.get("push_budget")
+        suffix = "（未设本地上限）" if budget is None else f"/{budget}"
+        message += f"\n近 24 小时已用推送 {status['push_used']}{suffix}"
     return message
 
 

@@ -508,7 +508,7 @@ class NativeStore(Store):
                 issues.append("delivery_uncertain")
             return dict(
                 push_used=push.used(self, now),
-                push_budget=self.get("push_budget", 4),
+                push_budget=self.get("push_budget"),
                 healthy=not issues,
                 issues=issues,
                 online=online,
