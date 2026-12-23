@@ -1,24 +1,32 @@
 # wechat2dot
 
-**把自己的微信接到已有的 DOT 主对话。** 你在手机上问娜娜一句，在 Mac 上继续聊，或者娜娜在云端发来一条续费提醒，只要它写入同一个主对话，桥接就会把新内容送到你的微信。在微信里直接回复，ChatGPT 主对话也能看到你发的话。
+**在微信里接着聊你的 ChatGPT DOT 主对话。** 在微信给 ClawBot 发消息，回到 ChatGPT 就能看到这条消息。在手机或电脑上向同一个 DOT 提问，回复也会送到微信。云端任务写入主对话的提醒同样会转发。
 
-[English](docs/README_EN.md) · [原生运行、排错与迁移](docs/NATIVE.md) · [Docker](docs/DOCKER.md) · [0.2 官方模式](docs/GETTING_STARTED.md)
+[English](docs/README_EN.md) · [原生运行与排错](docs/NATIVE.md) · [Docker](docs/DOCKER.md) · [AI Native 交流群二维码与有效期](docs/COMMUNITY.md) · [反馈问题](https://github.com/AndreLYL/wechat2dot/issues)
 
-## 社区交流
+## 安装前
 
-欢迎加入「AI Native 交流群」，和其他开发者交流 wechat2dot、Personal Agent、MCP 集成和 AI 自动化实践，一起完善开源项目。
+准备一台能持续在线的电脑或服务器、可绑定 ClawBot 的本人微信，以及在 ChatGPT 中打开过的 DOT 主对话。原生模式从绑定时开始同步，只同步选定的主对话，不导入历史消息。
 
-[微信扫码加入（最新群二维码及有效期）](docs/COMMUNITY.md) · [Bug 反馈和功能建议](https://github.com/AndreLYL/wechat2dot/issues)
+| 你想做什么 | 接入方式 |
+| --- | --- |
+| 在微信和 ChatGPT 之间继续同一段对话 | 按下文安装 2.0 原生模式，NAS 或服务器也可用 [Docker](docs/DOCKER.md) |
+| 只按微信消息 ID 回复来信 | 使用 [0.2 官方模式](docs/GETTING_STARTED.md)，需要 MCP Events 和私人 Tunnel |
+| 从 0.2 切换到原生模式 | 先按[迁移指南](docs/NATIVE.md#从-02-迁移)停用旧服务并保留数据 |
 
-## 第一次使用
+**同一个微信绑定只能运行一个收信服务。** 原生模式使用非公开的 ChatGPT 接口，接口或使用条款可能变化。设备码登录授予的权限超出所选主对话的范围。桌面端默认将凭据保存在系统钥匙串，待发消息和附件保存在本机私有目录。Docker 使用私有卷。
 
-**2.0.0a4 是预发布版。** macOS / Linux 可从终端直接安装：
+## 安装原生模式
+
+下面的命令会在需要时安装 uv，从 GitHub Releases 下载 [2.0.0a4 预发布版](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4)，然后启动配置向导。
+
+**macOS / Linux**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AndreLYL/wechat2dot/main/install.sh | sh
 ```
 
-Windows PowerShell 可下载并运行同一仓库的安装程序：
+**Windows PowerShell**
 
 ```powershell
 $installer = Join-Path $env:TEMP 'wechat2dot-install.ps1'
@@ -26,37 +34,39 @@ Invoke-WebRequest 'https://raw.githubusercontent.com/AndreLYL/wechat2dot/main/in
 & $installer
 ```
 
-安装程序使用 GitHub Release 的固定版本 wheel。已有源码检出时，也可使用下表中的本地命令。需要能持续在线的电脑、本人微信可绑定的 ClawBot，以及已经在 ChatGPT 打开过的 DOT 主对话。
+如果已经克隆仓库，在仓库根目录运行 `sh ./install.sh` 或 `.\install.ps1` 会安装本地源码。已有 uv 时也可以直接运行 `uv run --frozen wechat2dot setup`。主干可能包含预发布包中尚未提供的功能。
 
-| 系统 | 在仓库目录执行 |
+## 绑定并验证收发
+
+1. **绑定微信。** 用本人微信扫描向导在终端或浏览器中显示的专属二维码，在手机上确认。加入交流群与绑定无关，请勿分享登录二维码。
+2. **选择 DOT。** 按向导打开 ChatGPT，登录目标账号并输入设备码。如果登录被拒，检查 ChatGPT 安全设置是否允许设备码登录。有多个 DOT 时，选择要同步的那个。
+3. **检查连接。** 在刚绑定的微信机器人会话中发送 `/status`，确认手机收到状态回复。
+4. **从 DOT 发到微信。** 在 ChatGPT 的 DOT 主对话中输入「请只回复：桥接验收-37」，确认微信只收到一次 `桥接验收-37`。
+5. **从微信发回 DOT。** 在微信里发一句「我在微信里收到了」，回到同一个主对话，确认能看到自己发的这句话。
+
+## 日常使用
+
+- **消息与附件** 支持从微信发送文字、图片、文件和微信提供的语音转写。微信传入的附件默认上限为 20 MiB。
+- **回复排版** 短文本直接发送，列表、窄表格和代码块保留结构。宽表格按行展开并标明字段名，长文尽量在段落或列表项之间拆分。在 iPhone 微信中已验证宽表展开和代码复制时的换行、缩进与符号保留。
+- **任务与审批** 任务卡片显示开始和结束。需要审批时，请按卡片上的命令明确回复。
+- **微信命令** 发送 `/help` 查看命令，`/pause` 暂停同步，`/resume` 恢复同步。
+
+## 微信没收到消息怎么办？
+
+先在运行服务的电脑上执行 `wechat2dot status`。
+
+| 现象 | 下一步 |
 | --- | --- |
-| macOS、Linux | `sh ./install.sh` |
-| Windows PowerShell | `.\install.ps1` |
-| 已有 uv，想直接从检出目录运行 | `uv run --frozen wechat2dot setup` |
-| NAS 或服务器上的 Docker | [容器首次配置](docs/DOCKER.md) |
+| 显示 `waiting_context` | 在绑定的微信会话发送 `/ping` 刷新窗口。它本身没有文字回执，需要确认状态时再发 `/status`。 |
+| 显示 `uncertain` | 先到接收端核对消息。桥接会保留待核对记录，不会自动重发。 |
+| 主对话有新回复，微信仍没收到 | 运行 `wechat2dot status --json` 查看收发队列。用 `wechat2dot doctor --live` 检查网络和房间读取，详见[排错指南](docs/NATIVE.md#排错)。 |
 
-1. 用本人微信扫终端或浏览器显示的二维码，在手机上确认。
-2. 按向导打开 ChatGPT，用同一账号输入设备码。如果设备码登录被拒，在 ChatGPT 安全设置里开启设备代码登录。账号有多个 DOT 时，选择你想在微信收到消息的那个。
-3. 在刚绑定的微信会话发送 `/status`。看到状态回复后，在手机或 Mac 的 **DOT 主对话** 让它「只回复 桥接验收-37」。打开微信，核对正文和条数。再从微信发一句，回到 ChatGPT 主对话核对自己的消息。
+窗口恢复后，默认先发摘要，再按顺序补发保留期内的积压。想优先收到新消息，可以在原生 `config.toml` 中设置 `backlog_policy = "archive"` 并重启服务。旧回复和附件仍可在 DOT 主对话查看。[积压处理设置](docs/NATIVE.md#微信恢复后的积压处理)
 
-普通回复和写进主对话的云端提醒都走这条链路。新安装从绑定时开始。微信来信支持文字、图片、文件和微信提供的语音转写；文件上限 20 MiB。任务卡片显示开始和结束，审批需要你在微信里明确回复卡片上的命令。
+macOS 自动保活需要辅助功能权限。它仅在微信已运行、电脑空闲且屏幕解锁时向已绑定的机器人发送 `/ping`。可通过 `wechat2dot setup --no-auto-ping` 关闭。
 
-## 微信回复排版
+## 社区与许可
 
-原生模式会为从 DOT 主对话转发到微信的普通回复自动排版。短纯文本照常发送，标题、列表、窄表格和代码块保留结构。宽表格按行展开成带字段名的条目，方便在手机上逐项读完。长回复优先沿段落或列表项分段，尽量让链接和代码块保持完整。
+欢迎加入 [AI Native 交流群](docs/COMMUNITY.md)，交流部署、排错和 MCP 集成经验。可复现的 Bug 和功能建议请提交到 [GitHub Issues](https://github.com/AndreLYL/wechat2dot/issues)。
 
-在 iPhone 微信中已实测宽表展开和代码块复制，复制的代码保留换行、缩进和字面符号。
-
-## 微信暂时收不到时
-
-先运行 `wechat2dot status`。看到 `waiting_context`，在机器人会话里发 `/ping` 即可刷新；默认会先发积压摘要，再按顺序补发保留期内的内容。`/ping` 本身没有文字回执。看到 `uncertain`，请先核对用同一标记发送的那条消息。桥接保留这次记录，避免自动发送第二份。
-
-希望恢复后优先收到新回复，可以在原生配置中设置 `backlog_policy = "archive"` 并重启服务。旧回复和附件可回 DOT 主对话查看。[积压处理设置](docs/NATIVE.md#微信恢复后的积压处理)
-
-Mac 自动保活会请求辅助功能权限，只在微信已运行、电脑空闲且屏幕解锁时向已绑定的机器人发 `/ping`。可以用 `setup --no-auto-ping` 关闭。其他平台也支持来信后补发。[状态、窗口与恢复](docs/NATIVE.md)
-
-## 账号与隐私
-
-原生模式使用 ChatGPT 的非公开房间接口及设备码登录。用户授权的登录凭据权限大于单个房间，接口或使用条款可能变化。桥接固定到你选择的账号和主房间，凭据默认存于系统钥匙串；Docker 使用私有卷。待发消息和附件存放在本机私有数据目录。只希望微信收到针对微信来信的答复时，可选用 MCP Events 和私人 Tunnel 的官方模式，按微信消息 ID 回复。每个微信绑定只运行一个收信服务。[官方模式接入](docs/GETTING_STARTED.md)
-
-采用 MIT 许可证。微信协议、原生房间协议和可选编解码器的来源见[第三方声明](NOTICE.txt)。
+本项目采用 [MIT 许可证](LICENSE)。微信协议、原生房间协议和可选编解码器的来源见[第三方声明](NOTICE.txt)。
