@@ -38,7 +38,10 @@ if len(sys.argv) > 2 and sys.argv[2] == 'bound':
                           'token': 'fixture-sdk-token', 'base_url': 'https://ilinkai.weixin.qq.com'})
     store.set_enabled(True)
 try:
-    anyio.run(run_stdio, MCPServer(store, events))
+    server = MCPServer(store, events)
+    if '--signal-ready' in sys.argv[2:]:
+        print('ready', file=sys.stderr, flush=True)
+    anyio.run(run_stdio, server)
 finally:
     store.close()
 """
@@ -60,9 +63,16 @@ class SDKWireTests(unittest.TestCase):
     def start(self, bound=False):
         self.counter += 1
         state = Path(self.directory.name) / ("state-" + str(self.counter))
-        process = subprocess.Popen([sys.executable, "-c", CHILD, str(state)] + (["bound"] if bound else []), cwd=ROOT,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        args = [sys.executable, "-c", CHILD, str(state)]
+        if bound:
+            args.append("bound")
+        process = subprocess.Popen([*args, "--signal-ready"], cwd=ROOT, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.processes.append(process)
+        # Keep cold imports and store setup out of the five-second wire deadline.
+        ready, _, _ = select.select([process.stderr], [], [], 30)
+        self.assertTrue(ready, "SDK fixture startup timed out")
+        self.assertTrue(process.stderr.readline() == b"ready\n", "SDK fixture failed to start")
         return process
 
     def receive(self, process):

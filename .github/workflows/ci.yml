@@ -1,5 +1,15 @@
 name: CI
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
+
+# Only supersede older checks on the same PR. Never interrupt a release.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 env:
@@ -8,7 +18,25 @@ defaults:
   run:
     shell: bash
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select checks from the complete diff
+        id: scope
+        run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
+      - name: Check source files, local links and secrets
+        run: |
+          python3 scripts/check_source.py
+          python3 scripts/scan_secrets.py
+
   engine:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -20,7 +48,8 @@ jobs:
             python: '3.14'
           - os: windows-latest
             python: '3.12'
-          - os: macos-latest
+          # Keep Apple Silicon coverage on tags and manual runs.
+          - os: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && 'macos-latest' || 'macos-26-intel' }}
             python: '3.12'
     steps:
       - uses: actions/checkout@v4
@@ -57,8 +86,6 @@ jobs:
           export WECHAT2DOT_REQUIRE_CODECS=1
           uv run --frozen python -m unittest discover -s prototype_tests -v
           uv run --frozen wechat2dot demo
-      - run: uv run --frozen python scripts/scan_secrets.py
-        if: runner.os != 'Windows'
       - run: uv run --frozen python scripts/check_source.py
       - run: uv run --frozen python -m build --no-isolation
       - run: uv run --frozen python scripts/check_package.py
@@ -84,6 +111,8 @@ jobs:
           path: dist/
           if-no-files-found: error
   container:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
