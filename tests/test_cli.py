@@ -36,17 +36,25 @@ class StdioTests(unittest.TestCase):
             process.communicate(timeout=5)
         self.directory.cleanup()
 
-    def start(self):
+    def spawn(self):
         process = subprocess.Popen([sys.executable, "-m", "wechat_dot_bridge", "--state-dir", str(self.state), "serve"],
                                    cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.processes.append(process)
         return process
 
-    def request(self, process, value):
+    def start(self):
+        # Allow for cold SDK imports before timing the requests under test.
+        process = self.spawn()
+        ready = self.request(process, {"jsonrpc": "2.0", "id": 0, "method": "ping"}, timeout=30)
+        self.assertEqual(ready["id"], 0)
+        self.assertEqual(ready["result"], {})
+        return process
+
+    def request(self, process, value, *, timeout=5):
         process.stdin.write(json.dumps(value).encode() + b"\n")
         process.stdin.flush()
-        ready, _, _ = select.select([process.stdout], [], [], 5)
-        self.assertTrue(ready, "stdio response missing")
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        self.assertTrue(ready, f"stdio response missing after {timeout}s")
         return json.loads(process.stdout.readline())
 
     def test_actual_mcp_process_survives_invalid_frames_and_eof(self):
@@ -70,7 +78,8 @@ class StdioTests(unittest.TestCase):
     def test_process_lock_prevents_second_receiver_and_mutation(self):
         first = self.start()
         self.request(first, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
-        second = self.start()
+        # The competing process must exit before serving any requests.
+        second = self.spawn()
         output, error = second.communicate(timeout=5)
         self.assertEqual(output, b"")
         self.assertEqual(second.returncode, 2)
