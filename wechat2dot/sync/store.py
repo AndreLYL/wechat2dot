@@ -15,9 +15,10 @@ from wechat_dot_bridge.message_format import (
 )
 from wechat_dot_bridge.store import Store
 from wechat2dot.dot.client import DotError, ident
+from wechat2dot import __version__
 
 
-from . import delivery, push
+from . import delivery, latency, push
 
 CONTENT_STABILITY_SECONDS = 1
 
@@ -114,6 +115,8 @@ class NativeStore(Store):
 
         self.db.executescript(delivery.SCHEMA)
         self.db.executescript(push.SCHEMA)
+        self.db.executescript(latency.SCHEMA)
+        self.room_signals = {}
         self.on_enqueue = None
 
     def observe_echoes(self, binding, messages):
@@ -507,6 +510,13 @@ class NativeStore(Store):
                                   SELECT 1 FROM native_in WHERE state='uncertain' LIMIT 1""").fetchone():
                 issues.append("delivery_uncertain")
             return dict(
+                mode="native",
+                version=__version__,
+                running_build=self.get("running_build") if online else None,
+                dot_clock_offset=self.get("dot_clock_offset"),
+                room_scan_stats=self.get("room_scan_stats", {}),
+                outbox_block=self.get("outbox_block", {}),
+                connection_stats=self.get("connection_stats", {}),
                 push_used=push.used(self, now),
                 push_budget=self.get("push_budget"),
                 healthy=not issues,

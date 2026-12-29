@@ -8,10 +8,11 @@ from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.media import MediaWorker, safe_name
 from wechat_dot_bridge.net_transport import NetworkFailure
 from wechat_dot_bridge.transport import IlinkClient, TransientPreSendError, WeixinWorker, _application_error
+from wechat2dot.dot.auth import AuthRequired
 from wechat2dot.dot.http import FileTooLarge, FileUnavailable, NetworkError
 from wechat2dot.dot.client import AccountChanged, DotError, DotProtocolError
 from wechat_dot_bridge.message_format import reference_id
-from .sync import delivery
+from .sync import delivery, latency
 from .sync.store import digest
 from .sync.inline_images import download_image
 from .sync.probes import PROBE_SOURCE, PROBE_TTL
@@ -29,6 +30,9 @@ class Outgoing:
         self.push = PushQueue(store, reply_window_seconds, push_budget)
         store.put("send_window_seconds", window)
         self.client = client or IlinkClient()
+        self.media_wake = None
+        self._media_task = self._media_identity = None
+        self._block_reason = store.get("outbox_block", {}).get("reason")
 
     def route(self):
         owner = self.s._binding()
@@ -132,38 +136,133 @@ class Outgoing:
                 s.event("catchup_summary")
         return True
 
+    async def close(self):
+        if self._media_task is not None:
+            self._media_task.cancel()
+            await asyncio.gather(self._media_task, return_exceptions=True)
+            self._media_task = None
+            self._media_identity = None
+
+    def _block(self, reason):
+        """Only write state changes. Never include message IDs or addresses."""
+        if reason == self._block_reason:
+            return
+        stats = self.s.get("outbox_block", {})
+        counts = stats.get("counts", {})
+        if reason is not None:
+            counts[reason] = counts.get(reason, 0) + 1
+        self.s.put("outbox_block", {
+            "reason": reason, "since": self.s.clock() if reason else None,
+            "counts": counts,
+        })
+        self._block_reason = reason
+
+    async def _download(self, row, body):
+        if row["kind"] == "inline_image":
+            dns = getattr(getattr(self.dot, "http", None), "dns", "system")
+            return await asyncio.to_thread(download_image, body["url"], dns=dns)
+        data, name, mime = await self.dot.download_file(
+            self.b.room_id, body["file_id"], self.b.account_id
+        )
+        if not mime or mime.lower() == "application/octet-stream":
+            mime = body.get("mime")
+        media_type = (mime or "").partition("/")[0].lower()
+        return {
+            "data": data,
+            "name": safe_name(name or body["name"]),
+            "kind": media_type if media_type in {"image", "video"} else "file",
+        }
+
+    def _identity(self, binding, row):
+        return (binding["id"], binding["owner"], row["id"], row["body"], self.b)
+
+    async def _prepare_media(self, binding, row, body):
+        if not self.media_wake:
+            return await self._download(row, body)
+        if self._media_task is None:
+            # Keep one bounded download, never a parallel WeChat write. Give a
+            # quick download first refusal before considering unrelated text.
+            self._media_identity = self._identity(binding, row)
+            self._media_task = asyncio.create_task(self._download(row, body))
+            self._media_task.add_done_callback(lambda _: self.media_wake())
+            await asyncio.wait([self._media_task], timeout=0.25)
+        if not self._media_task.done():
+            return None
+        task, self._media_task = self._media_task, None
+        self._media_identity = None
+        return task.result()
+
+    def _next(self, paused, now):
+        # Retain all ordering barriers except an independent, unsent attachment
+        # still being downloaded or waiting for download retry. A sibling part
+        # can never pass its predecessor, even across restart.
+        rows = self.s.db.execute(
+            """SELECT o.* FROM native_out o WHERE o.state='queued'
+            AND (o.priority<1 OR ?=0) AND (o.priority>=0 OR ?=0)
+            AND NOT EXISTS (SELECT 1 FROM native_out prev WHERE prev.source=o.source
+                AND prev.part<o.part AND prev.state IN ('queued','sending','waiting_context'))
+            ORDER BY o.priority,o.stamp,o.source,o.part""",
+            (paused or bool(self.s.get("protocol_stop")), paused),
+        )
+        reason = None
+        for row in rows:
+            if row["kind"] in ("file", "inline_image"):
+                if row["attempts"] == 0 and row["retry"] > now:
+                    reason = "attachment_retry"
+                    continue
+                if self._media_task is not None and (
+                    self._media_identity[2] != row["id"] or not self._media_task.done()
+                ):
+                    reason = "attachment_download"
+                    if not row["attempts"]:
+                        continue
+                    break
+            if row["retry"] > now:
+                reason = "send_retry" if row["attempts"] else "push_merge"
+                break
+            if row["priority"] == 1 and self.s.db.execute(
+                """SELECT 1 FROM native_seen WHERE state IN ('observing','streaming')
+                   AND stamp>=? AND stamp<? LIMIT 1""",
+                (self.s.get("archive_before", 0), row["stamp"]),
+            ).fetchone():
+                reason = "prior_unfinished"
+                break
+            self._block(reason)
+            return row
+        self._block(reason)
+        return None
+
     async def tick(self):
         s, now = self.s, self.s.clock()
         binding = s.get_binding()
         if not binding or not binding["enabled"] or binding["status"] != "ready":
+            await self.close()
             return False
+        if self._media_task is not None:
+            media = s.db.execute(
+                "SELECT id,body FROM native_out WHERE id=? AND state='queued'",
+                (self._media_identity[2],),
+            ).fetchone()
+            if (not media or self._identity(binding, media) != self._media_identity
+                    or s.get("paused") or s.get("protocol_stop")):
+                await self.close()
+            elif self._media_task.done() and isinstance(
+                self._media_task.exception(), (AccountChanged, DotProtocolError, AuthRequired)
+            ):
+                task, self._media_task = self._media_task, None
+                self._media_identity = None
+                task.result()
         with s._transaction():
             ctx = self.route()
-            if (
-                not self.refresh_window(ctx)
-                or max(s.get("wx_retry", 0), binding.get("send_retry_at", 0)) > now
-            ):
+            if not self.refresh_window(ctx):
+                self._block("context")
+                return False
+            if max(s.get("wx_retry", 0), binding.get("send_retry_at", 0)) > now:
+                self._block("wechat_cooldown")
                 return False
             self.push.refresh(ctx)
-            paused = bool(s.get("paused"))
-            row = s.db.execute(
-                """SELECT o.* FROM native_out o WHERE o.state='queued'
-                AND (o.priority<1 OR ?=0) AND (o.priority>=0 OR ?=0)
-                AND NOT EXISTS (SELECT 1 FROM native_out prev WHERE prev.source=o.source
-                    AND prev.part<o.part AND prev.state IN ('queued','sending','waiting_context'))
-                ORDER BY o.priority,o.stamp,o.source,o.part LIMIT 1""",
-                (paused or bool(s.get("protocol_stop")), paused),
-            ).fetchone()
-            if not row or row["retry"] > now:
-                return False
-            if (
-                row["priority"] == 1
-                and s.db.execute(
-                    """SELECT 1 FROM native_seen WHERE state IN ('observing','streaming')
-                       AND stamp>=? AND stamp<? LIMIT 1""",
-                    (s.get("archive_before", 0), row["stamp"]),
-                ).fetchone()
-            ):
+            row = self._next(bool(s.get("paused")), now)
+            if not row:
                 return False
             if row["kind"] == "text" and row["part"] == 0 and row["priority"] == 1:
                 text_record = s.db.execute(
@@ -199,10 +298,13 @@ class Outgoing:
             "peer": binding["owner"],
             "context_token": ctx["context_token"],
         }
-        if row["kind"] == "inline_image":
+        if row["kind"] in ("inline_image", "file"):
             try:
-                dns = getattr(getattr(self.dot, "http", None), "dns", "system")
-                reply["attachment"] = await asyncio.to_thread(download_image, body["url"], dns=dns)
+                attachment = await self._prepare_media(binding, row, body)
+                if attachment is None:
+                    self._block("attachment_download")
+                    return True
+                reply["attachment"] = attachment
             except NetworkFailure:
                 with s._transaction():
                     s.db.execute(
@@ -211,16 +313,13 @@ class Outgoing:
                     )
                     s.event("inline_image_unavailable", row["id"])
                 return True
-        elif row["kind"] == "file":
-            try:
-                data, name, mime = await self.dot.download_file(
-                    self.b.room_id, body["file_id"], self.b.account_id
-                )
             except (FileTooLarge, FileUnavailable) as exc:
                 with s._transaction():
-                    s.db.execute(
-                        "UPDATE native_out SET state='failed' WHERE id=?", (row["id"],)
-                    )
+                    if not s.db.execute(
+                        "UPDATE native_out SET state='failed' WHERE id=? AND state='queued'",
+                        (row["id"],),
+                    ).rowcount:
+                        return True
                     s.event(
                         "file_too_large"
                         if isinstance(exc, FileTooLarge)
@@ -239,17 +338,10 @@ class Outgoing:
             except (NetworkError, DotError):
                 s.event("dot_attachment_retry", row["id"])
                 s.db.execute(
-                    "UPDATE native_out SET retry=? WHERE id=?", (now + 30, row["id"])
+                    "UPDATE native_out SET retry=? WHERE id=? AND state='queued'",
+                    (s.clock() + 30, row["id"]),
                 )
-                return False
-            if not mime or mime.lower() == "application/octet-stream":
-                mime = body.get("mime")
-            media_type = (mime or "").partition("/")[0].lower()
-            reply["attachment"] = {
-                "data": data,
-                "name": safe_name(name or body["name"]),
-                "kind": media_type if media_type in {"image", "video"} else "file",
-            }
+                return True
         else:
             reply["text"] = body
         with s._transaction():
@@ -291,6 +383,7 @@ class Outgoing:
             ).rowcount
             if not changed:
                 return False
+            latency.claimed(s, group, push, claim_at)
             if push:
                 self.push.reserve(group, s.clock())
             s.db.execute(

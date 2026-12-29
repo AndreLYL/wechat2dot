@@ -90,6 +90,49 @@ uv run wechat2dot --config ./runtime/bridge.json queue
 
 短暂网络中断会有界退避重试。证书验证失败等错误会终止；不要通过清库、改变回复 key 或放开认证来“恢复”。若任务需要登录或审批，要回 DOT 完成。
 
+<a id="latency"></a>
+## 官方 MCP Tunnel 模式测速
+
+先让原 DOT 调一次 `get_weixin_status` 查看在线进程的 `running_build`。若没有该字段，先核对是否已经升级和重启。旧版可能把测速命令当成普通聊天。检查 `enabled` 为真且 `events.active_subscriptions` 为 1，进行以下两组对照。
+
+1. 在绑定的本人微信会话单独发送纯文字 `/w2d-speed`。收到含“【桥接测速】”的固定回执即完成一次。该指令复用普通微信回复通道和发送限流，不调用 DOT、不触发事件。引用、语音转写、附带媒体或多余空格按普通消息处理。队列已满时可能没有回执。
+2. 再发“只回复 W2D-01”，逐次换编号。让 DOT 收到事件立即用 `data.message_id` 调 `read_weixin_message`，简单任务直接发一次 `final:true` 的文字回复。已有约定见[接入指南](GETTING_STARTED.md#first-message)上方。带附件、需要审批或调用其他工具的任务另测。
+3. 手机从点发送计到首段答案出现，再计到完整答案可见。分别记录冷启动和连续运行，建议每组至少 10 次，逐条等待，保留失败和超时。升级前后在同一网络和同一会话测相同任务。旧版没有专用回环时只比较普通短答。
+
+在桥接主机另开终端，使用现有配置读取最近 30 条的汇总。[Docker 部署](DOCKER_OFFICIAL.md)有容器内命令。
+
+```sh
+uv run wechat2dot --config ./runtime/bridge.json latency --summary --limit 30
+```
+
+`groups` 按无附件来信 `text`、含附件或关联附件的 `media` 和桥接测速 `local_probe` 分开。时长字段在 `phase_ms` 中，以毫秒计。每项给出有效样本 `n`、中位数 `p50`、`p95`、缺失 `missing` 和负时差 `negative`。请求可能重叠，设备校时也可能引入负值。缺失与负值均不计入分位数。历史数据没有采集的阶段会缺失。
+
+| 阶段 | 含义和排查方向 |
+| --- | --- |
+| `receive_to_enqueue`、`enqueue_to_event_start` | 桥接收到消息到事件入队、入队到首次回调。检查附件下载、队列、数据库和主机负载 |
+| `callback_http`、`event_to_ack_including_retries` | 成功一轮的回调耗时、含重试的总时间。若两者差距大，检查 `callback_retried` 和回调网络 |
+| `callback_to_dispatch` | 回调确认到桥接接到读取工具调用，涵盖平台调度、审批和 Tunnel 传输，无法据此单独计算模型耗时 |
+| `dispatch_to_read_thread`、`read_server` | 读取工具等待工作线程、桥接处理读取的耗时 |
+| `read_complete_to_final_dispatch` | 读取完成到最终回复工具调用进入桥接，包含网络、DOT 处理和其间其他操作。旧数据可参考 `read_to_final_reply_queue` |
+| `final_dispatch_to_queue`、`final_queue_to_send` | 最终回复调用进入桥接到入队、入队到首次发送。检查线程等待、队列、上下文和限流 |
+| `final_send_to_first_accept` | 最终回复尝试发送到微信接口受理首段，可能包括重试和媒体上传 |
+| `receive_to_final_first_accept`、`receive_to_final_complete` | 从桥接收到来信到第一条最终回复首段、全部分段受理。按该回复的主消息统计，排除中途进度与状态提示 |
+
+**判断 3 秒目标要看手机。** `final_within_3s` 只统计桥接收到来信至首次最终回复全部分段被微信接口受理不超过 3000 毫秒的条数。结合 `messages`、`no_final_queued`、`final_unaccepted` 和阶段缺失量一起看。手机上行、微信下行和客户端展示都在这段计时之外。人工确认送达不会补造受理时间。切勿用“正在输入”、进度提示、`receive_to_first_accept` 或回环速度替代最终答案。
+
+汇总只含数字和固定字段。需逐条排查时去掉 `--summary`，仅在本机查看带不透明标识和时间戳的详情。不要对外粘贴个人配置、完整回调地址或详细时间线。
+
+### 开发者离线复测
+
+在新版源码目录，用相同的解释器和历史规模，各运行一次下列脚本。把 `../baseline` 替换为待比较的旧版源码目录。
+
+```sh
+.venv/bin/python tests/benchmark_official.py ../baseline --history 10000 --samples 30
+.venv/bin/python tests/benchmark_official.py . --history 10000 --samples 30
+```
+
+脚本使用临时 SQLite 库和合成历史，每 20 条含一个附件，预热 3 次后统计收信入库、事件发送、读答、微信发送及总时间。网络和 DOT 由本地函数代替，未覆盖常驻调度和真实 Tunnel。该结果仅用于识别桥接内部性能退化。
+
 ## 保存 key 或扫码遇到问题
 
 - `key_already_exists`：密钥文件已经存在，`save-key` 不覆盖它。不要为了重跑教程删除有效凭据。到期换 key 见[维护](RELIABILITY.md#maintenance)。

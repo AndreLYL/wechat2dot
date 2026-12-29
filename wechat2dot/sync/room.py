@@ -3,10 +3,13 @@
 import asyncio
 import math
 import re
+import time
 
 from wechat_dot_bridge.message_format import split_text
 from wechat2dot.dot.client import (
     PAGE_LIMIT,
+    AccountChanged,
+    DotError,
     DotProtocolError,
     attachments_of,
     in_progress,
@@ -15,6 +18,7 @@ from wechat2dot.dot.client import (
     sender_of,
     timestamp_of,
 )
+from wechat2dot.dot.http import NetworkError
 from . import latency
 from .cards import approval_view, linked_tasks
 from .layout_blocks import layout_blocks
@@ -102,49 +106,128 @@ class RoomReader:
         self.inline_images = inline_images
         self.growth = GrowthSamples()
         self.lock = asyncio.Lock()
+        self.on_wake = None
+        self._history = None
+        self._covered = set()
+        self._retry_history = 0
+        self._require_scan = False
+
+    async def close(self):
+        if self._history is not None:
+            self._history.cancel()
+            await asyncio.gather(self._history, return_exceptions=True)
+            self._history = None
+            self._covered.clear()
+
+    def _reap(self):
+        if self._history is not None and self._history.done():
+            finished, self._history = self._history, None
+            self._covered.clear()
+            finished.result()  # Propagate authentication and protocol failures.
+
+    def _metrics(self, lane, started, pages, *, state="complete", wait=0):
+        # Never include IDs, cursors, URLs or payloads in status.
+        stats = self.s.get("room_scan_stats", {})
+        stats[lane] = {
+            "state": state, "pages": pages,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+            "lock_wait_ms": round(wait * 1000, 2),
+        }
+        self.s.put("room_scan_stats", stats)
 
     async def read(self, full=False):
-        async with self.lock:
-            return await self._reconcile(full)
+        """Strong read for setup and explicit POST verification."""
+        return await self._read(full, live=False)
 
-    async def _reconcile(self, full):
-        s, b = self.s, self.b
-        baseline = s.get("baseline")
-        head = s.get("head")
-        pending = {
-            r[0]
-            for r in s.db.execute(
+    async def read_live(self, full=False):
+        """Reconcile the contiguous head, deferring only known older pages."""
+        return await self._read(full, live=True)
+
+    async def _read(self, full, live):
+        started = time.monotonic()
+        async with self.lock:
+            wait = time.monotonic() - started
+            self._reap()
+            if self._retry_history and time.monotonic() >= self._retry_history:
+                full = True
+            b, s = self.b, self.s
+            baseline, head = s.get("baseline"), s.get("head")
+            pending = {r[0] for r in s.db.execute(
                 "SELECT id FROM native_seen WHERE state IN ('streaming','observing')"
+            )}
+            late = {r[0] for r in s.db.execute("SELECT source FROM native_late_files_pending")}
+            required = pending | late
+            fetched, pages, cursor = await self._pages(
+                b, baseline, head if live or not full else None,
+                set() if live else required,
             )
-        }
-        late_pending = {r[0] for r in s.db.execute("SELECT source FROM native_late_files_pending")}
-        pending.update(late_pending)
-        before = None
+            # Never advance across a gap. A nonempty cursor here means the saved
+            # anchor was actually present, even when a reconnect spans many pages.
+            missing = {
+                key for key in pending if key not in fetched or fetched[key].get("deleted_at")
+            }
+            self._reap()  # History may have failed during the head request.
+            if self._history is not None:
+                if not cursor:
+                    # A newer, complete observation supersedes the whole
+                    # background snapshot, including rows now absent.
+                    await self.close()
+                else:
+                    self._covered.update(fetched)
+                    self._require_scan |= full
+            verify = full or (live and bool(missing))
+            needs_history = bool(cursor and (verify or not late.issubset(fetched)))
+            self._apply(
+                b, baseline, fetched,
+                late.intersection(fetched) if needs_history else late,
+                missing if verify and not cursor else set(), update_head=True,
+            )
+            self._metrics("live" if live else "strong", started, pages, wait=wait)
+            if not cursor and full:
+                self._retry_history = 0
+            if (needs_history and self._history is None
+                    and time.monotonic() >= self._retry_history):
+                self._require_scan = full
+                self._covered = set()
+                self._history = asyncio.create_task(
+                    self._backfill(b, baseline, cursor, set(fetched), missing, late - fetched.keys())
+                )
+            return len(fetched)
+
+    async def _page(self, b, before):
+        page = await self.client.messages(
+            b.room_id, PAGE_LIMIT, before=before, account_id=b.account_id,
+        )
+        for item in page:
+            if not isinstance(item, dict):
+                raise DotProtocolError("unrecognized room message")
+            ts = timestamp_of(item)
+            if (
+                not isinstance(item.get("id"), str)
+                or not item["id"]
+                or ts is None
+                or not math.isfinite(ts)
+            ):
+                raise DotProtocolError("unrecognized room message")
+            if not isinstance(item.get("content"), dict) or not isinstance(
+                sender_of(item), str
+            ):
+                raise DotProtocolError("unrecognized room content")
+        return page
+
+    async def _pages(self, b, baseline, head, required, *, before=None, exclude=()):
         fetched = {}
+        pages = 0
         link_time = None
         while True:
-            page = await self.client.messages(
-                b.room_id, PAGE_LIMIT, before=before, account_id=b.account_id
-            )
-            for item in page:
-                ts = timestamp_of(item)
-                if (
-                    not isinstance(item.get("id"), str)
-                    or not item["id"]
-                    or ts is None
-                    or not math.isfinite(ts)
-                ):
-                    raise DotProtocolError("unrecognized room message")
-                if not isinstance(item.get("content"), dict) or not isinstance(
-                    sender_of(item), str
-                ):
-                    raise DotProtocolError("unrecognized room content")
+            page = await self._page(b, before)
+            pages += 1
             if not page:
                 break
             oldest = page[0]["id"]
-            if oldest in fetched:
+            if oldest in fetched or oldest in exclude:
                 raise DotProtocolError("room pagination did not advance")
-            fetched.update((item["id"], item) for item in page)
+            fetched.update((item["id"], item) for item in page if item["id"] not in exclude)
             if len(page) < PAGE_LIMIT:
                 break
             if baseline is None:
@@ -152,13 +235,114 @@ class RoomReader:
                     link_time = timestamp_of(page[-1])
                 if timestamp_of(page[0]) < link_time:
                     break
-                before = oldest
-                continue
-            if timestamp_of(page[0]) < baseline["time"] or (
-                not full and head in fetched and pending.issubset(fetched)
-            ):
+            elif timestamp_of(page[0]) < baseline["time"]:
                 break
+            elif head in fetched and required.issubset(fetched):
+                return fetched, pages, oldest
             before = oldest
+            # Some clients can return cached pages without yielding.
+            await asyncio.sleep(0)
+        return fetched, pages, None
+
+    def _still_bound(self, b, baseline):
+        return (self.b == b and self.s.get("baseline") == baseline
+                and not self.s.get("protocol_stop")
+                and self.s.get("dot_error") not in ("auth_required", "account_changed"))
+
+    async def _check_pending(self, b, baseline, missing, late):
+        # An old streaming message can be thousands of pages from the head.
+        # Look just before its nearest known successor. Only a positive match
+        # is usable; a vanished or invalid cursor must fall back to a scan.
+        targets = missing | late
+        if len(targets) != 1:
+            return False
+        key = next(iter(targets))
+        anchor = self.s.db.execute(
+            """SELECT id FROM native_seen WHERE state!='removed'
+               AND stamp>(SELECT stamp FROM native_seen WHERE id=?)
+               ORDER BY stamp LIMIT 1""", (key,),
+        ).fetchone()
+        if not anchor:
+            return False
+        try:
+            page = await self._page(b, anchor[0])
+        except (DotProtocolError, AccountChanged):
+            raise
+        except DotError:
+            return False
+        item = next((it for it in page if it["id"] == key), None)
+        if (not item or item.get("deleted_at") or sender_of(item) not in b.dot_members
+                or timestamp_of(item) < baseline["time"] or key in baseline["ids"]):
+            return False
+        async with self.lock:
+            if not self._still_bound(b, baseline) or key in self._covered:
+                return False
+            self._apply(b, baseline, {key: item}, late.copy(), set(), update_head=False)
+            self._covered.add(key)
+        return True
+
+    async def _backfill(self, b, baseline, cursor, front, missing, late):
+        started = time.monotonic()
+        self._metrics("history", started, 0, state="running")
+        pages, wait = 0, 0
+        try:
+            # Network I/O for old pages never holds the live reader's lock.
+            if await self._check_pending(b, baseline, missing - front, late):
+                pages = 1
+                if not self._require_scan and not missing.intersection(front):
+                    self._metrics("history", started, pages, state="targeted")
+                    return
+            fetched, scanned, _ = await self._pages(
+                b, baseline, None, set(), before=cursor, exclude=front,
+            )
+            pages += scanned
+            ordered = oldest_first(list(fetched.values()))
+            # Only a successful scan reaching the baseline may establish absence.
+            missing.difference_update(i["id"] for i in ordered if not i.get("deleted_at"))
+            for start in range(0, len(ordered) + 1, PAGE_LIMIT):
+                queued = time.monotonic()
+                async with self.lock:
+                    wait += time.monotonic() - queued
+                    if not self._still_bound(b, baseline):
+                        self._retry_history = time.monotonic()
+                        self._metrics("history", started, pages, state="superseded", wait=wait)
+                        return
+                    # A newer live read wins over every stale snapshot, including
+                    # deletion and attachment observations, and owns the head.
+                    batch = {i["id"]: i for i in ordered[start:start + PAGE_LIMIT]
+                             if i["id"] not in self._covered}
+                    final = start + PAGE_LIMIT >= len(ordered)
+                    check_late = late - self._covered if final else late.intersection(batch)
+                    self._apply(
+                        b, baseline, batch, check_late,
+                        missing - self._covered if final else set(), update_head=False,
+                    )
+                    late.difference_update(batch)
+                    if final:
+                        break
+                await asyncio.sleep(0)
+            self._retry_history = 0
+            self._metrics("history", started, pages, wait=wait)
+        except asyncio.CancelledError:
+            self._metrics("history", started, pages, state="cancelled", wait=wait)
+            raise
+        except Exception as exc:
+            if isinstance(exc, NetworkError) or (
+                isinstance(exc, DotError) and not isinstance(exc, (AccountChanged, DotProtocolError))
+            ):
+                # A transient failure on an old page must not stall a healthy head.
+                self._retry_history = time.monotonic() + 30
+                self._metrics("history", started, pages, state="retry", wait=wait)
+                self.s.event("history_read_retry")
+                return
+            self._retry_history = time.monotonic()
+            self._metrics("history", started, pages, state="failed", wait=wait)
+            if self.on_wake:
+                self.on_wake()
+            raise
+
+    def _apply(self, b, baseline, fetched, late_pending, pending, *, update_head):
+        s = self.s
         now = s.clock()
         items = oldest_first(list(fetched.values()))
         with s._transaction():
@@ -191,26 +375,24 @@ class RoomReader:
                         mid = item["id"]
                         self.observe(item, stamp, now, late_pending=mid in late_pending)
                         late_pending.discard(mid)
-                # Pagination covers the candidate sources, or reaches the room baseline.
                 for mid in late_pending:
                     s.clear_late_file_candidate(mid)
-            if full and baseline is not None:
-                # A full sweep can positively establish that an unfinished item disappeared.
-                for pending in s.db.execute(
-                    "SELECT id FROM native_seen WHERE state IN ('observing','streaming')"
-                ).fetchall():
-                    candidate = fetched.get(pending[0])
-                    if candidate is None or candidate.get("deleted_at"):
-                        s.db.execute(
-                            "UPDATE native_seen SET state='removed' WHERE id=?",
-                            (pending[0],),
-                        )
-                        s.event("source_message_removed", pending[0])
-                        self.growth.pending.pop(pending[0], None)
-            if items:
-                s.put("head", items[-1]["id"])
-            s.put("dot_ok", now)
-        return len(items)
+            for mid in pending:
+                candidate = fetched.get(mid)
+                if candidate is None or candidate.get("deleted_at"):
+                    removed = s.db.execute(
+                        """UPDATE native_seen SET state='removed' WHERE id=?
+                           AND state IN ('observing','streaming')""", (mid,),
+                    ).rowcount
+                    if removed:
+                        s.event("source_message_removed", mid)
+                        self.growth.pending.pop(mid, None)
+                        if s.on_enqueue:
+                            s.on_enqueue()
+            if update_head:
+                if items:
+                    s.put("head", items[-1]["id"])
+                s.put("dot_ok", now)
 
     def observe(self, item, stamp, now, *, late_pending=False):
         s, mid = self.s, item["id"]
@@ -259,6 +441,7 @@ class RoomReader:
                 "UPDATE native_seen SET digest=?,observed=?,state=? WHERE id=?",
                 (version, now, state, mid),
             )
+        latency.relation(s, mid, item)
         if state == "streaming":
             return
         stable_reads = (row and row["state"] == state and version == row["digest"]

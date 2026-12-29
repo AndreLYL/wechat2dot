@@ -14,8 +14,10 @@ from .tool_contract import (
 
 
 class MCPServer:
-    def __init__(self, store, events, typing=None):
+    def __init__(self, store, events, typing=None, *, running_build=None, connection_stats=None):
         self.store, self.events = store, events
+        self.running_build = running_build
+        self.connection_stats = connection_stats
         self.typing = typing
         self.wake_workers = None
 
@@ -96,6 +98,10 @@ class MCPServer:
         try:
             if name == "get_weixin_status":
                 value = self.store.get_status()
+                if self.running_build is not None:
+                    value["running_build"] = self.running_build
+                if self.connection_stats is not None:
+                    value["weixin_http"] = self.connection_stats()
                 value["events"] = self.events.status()
                 value["active_subscriptions"] = value["events"]["active_subscriptions"]
                 if self.typing is not None:
@@ -159,14 +165,16 @@ class MCPServer:
                     value = self.store.stage_attachment(encoded, arguments["kind"], arguments["name"], arguments.get("upload_id"), arguments.get("offset", 0), arguments.get("final", True))
                 elif name == "reply_weixin_attachment":
                     value = self.store.queue_reply(arguments["message_id"], arguments.get("text", ""), arguments.get("reply_key"), arguments["attachment_id"], final=arguments.get("final",True), **{k:arguments[k] for k in WORK_ARGUMENTS if k in arguments})
+                    self._wake("send")
                     if self.typing is not None:
                         self.typing.sync(arguments["message_id"])
-                    self._wake("send", "typing")
+                        self._wake("typing")
                 elif name == "reply_weixin_message":
                     value = self.store.queue_reply(arguments["message_id"], arguments["text"], arguments.get("reply_key"), final=arguments.get("final",True), **{k:arguments[k] for k in WORK_ARGUMENTS if k in arguments})
+                    self._wake("send")
                     if self.typing is not None:
                         self.typing.sync(arguments["message_id"])
-                    self._wake("send", "typing")
+                        self._wake("typing")
                 elif name == "get_weixin_send_status":
                     value = self.store.send_status(arguments["message_id"], arguments.get("reply_id"))
                 else:

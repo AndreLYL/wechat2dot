@@ -14,7 +14,22 @@ DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现�
 
 微信传往 DOT 的附件默认最多 20 MiB。可在 `config.toml` 将 `inbound_file_mib` 设置为 1 至 64。普通文件可用更高上限，图片、视频和语音仍受 20 MiB 或更低配置值限制。微信和 DOT 服务也可能有自己的上限。回滚到不支持此选项的版本前，先从 `config.toml` 去掉显式设置的 `inbound_file_mib`。
 
+<a id="latency"></a>
+
 ## 发送确认、耗时和推送额度（开发版）
+
+a5 首次交互安装可选择原生模式或查看私人 Tunnel 指引。脚本部署可显式指定 `setup --mode native`。已有安装和无交互模式不增加提问。私人 Tunnel 的服务器部署和测速分别见 [Docker](DOCKER_OFFICIAL.md) 和[分段耗时](CONNECT_DOT.md#latency)。
+
+在本人微信单独发 `/w2d-speed` 测微信与桥接回环。等收到回复，再发「只回复 测试37」，从手机发送计到手机显示正文。每轮换一个标记，逐条记录失败与超时。不要把回环、输入状态、进度通知或服务端受理时间当成完整答案到达时间。
+
+```sh
+wechat2dot status --recent 30 --json
+```
+
+- `running_build` 显示在线进程版本和代码指纹。核对 `socket`、`room_scan_stats`、`outbox_block` 与 `connection_stats`。发件连接复用率看 `send_reused / send_requests`，长轮询独立。重启后连接计数重置。
+- `recent` 只含脱敏阶段信息，按收、发方向分别统计最近 1–200 条，单位为秒。来信看收信到提交及 POST 耗时，回信看事件到观察、完成到冻结、排队、接口往返与分段受理。按时间相邻不能确认问答关系，只有 DOT 给出唯一明确引用才记录 `linked_received_to_first_accept`。旧记录、缺失的阶段和逆序时间差显示为 null。
+- `reply_window` 与 `push` 是发送时的窗口分类。老版本缺少分类时标为 `unknown`。窗口同时校验本机收到的时间和按服务器偏差换算的原消息时间。历史对账让出实时读取机会，未完成的前序回复、同一消息的分段顺序和全局限流继续生效。
+
 
 发送后拿到有效的微信消息 ID，桥接才会记录接口受理。HTTP 200 的空包体以及只有 `ret=0` 的回执会进入待核对。原生服务在 120 秒内从轮询匹配到机器人回声时会更新该条记录。超过期限只记一次 `no_echo`，结果不明的消息在重启后也不会自动重发。手机收件时间需要另行观察。
 
@@ -24,6 +39,7 @@ DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现�
 | --- | --- | --- |
 | `typing` | `true` | 有有效上下文时，收到本人消息即异步取票并点亮输入状态，连续失败 3 次后暂停提示 10 分钟。 |
 | `reply_window_seconds` | `600` | 此期限内产生于最近本人来信之后的回复走回复路径。 |
+| `instant_first_push` | `false` | 可选设为 `true`。本机不限额度、无其他待发正文且最近 5 秒无推送时，新近完成的独立单段文字推送可先发。可能增加突发时的微信调用次数。旧内容、时钟不明、重试和有额度限制时保留合并等待。回退至旧版前移除此项。 |
 | `push_budget` | 省略，本地不限条数 | 微信对主动推送返回 `ret=-2` 时暂停，等本人再次来信。可显式设为正整数，限制最近 24 小时的推送次数，最后一次发汇总。设为 0 可暂停主动推送。附件计一次，短推送最多合并等待 3 秒。 |
 | `channel_version` | `2.4.10/wechat2dot-<版本>` | 如需回退协议身份，可设置为字符串 `"0.1.0"`。 |
 | `stream_blocks` | `false` | 预留开关。此版本按完整回复发送，提前分段开发取决于 P4 的真机数据。 |
@@ -94,6 +110,6 @@ DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现�
 
 ## 分发和真机验收
 
-当前预发布版为 `2.0.0a4`。安装脚本和 Homebrew 从 GitHub Release 下载。从源码可以构建 wheel、源码包及 Docker 镜像。发布工作流使用已存在的对应标签，构建、测试并分别发布至 PyPI、GHCR、GitHub Release 和 Homebrew tap。PyPI 需要账号配置 trusted publishing 并在仓库变量中开启 `PUBLISH_PYPI=true`。Homebrew 可由发布者将同一份校验过的 formula 推送至 tap，也可配置专用写入凭据。可直接使用安装脚本，或从 [a4 发布页](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4) 获取 wheel、源码包和 Homebrew formula。
+当前公开预发布版为 `2.0.0a4`，`2.0.0a5` 为本地测试候选版。安装脚本和 Homebrew 从 GitHub Release 下载。从源码可以构建 wheel、源码包及 Docker 镜像。发布工作流使用已存在的对应标签，构建、测试并分别发布至 PyPI、GHCR、GitHub Release 和 Homebrew tap。PyPI 需要账号配置 trusted publishing 并在仓库变量中开启 `PUBLISH_PYPI=true`。Homebrew 可由发布者将同一份校验过的 formula 推送至 tap，也可配置专用写入凭据。可直接使用安装脚本，或从 [a4 发布页](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4) 获取 wheel、源码包和 Homebrew formula。
 
 本地证据见[候选版验收记录](NATIVE_VALIDATION.md)。上线验收还需记录两端可见的实际结果，尤其是 30 小时自动保活、关闭保活 26 小时后的补发、进程在发送期间退出、重启登录、10 分钟断网、首次安装计时，以及 7 天连续运行中每条消息的去向。接口受理与手机实际出现分别记录。

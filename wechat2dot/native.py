@@ -41,6 +41,25 @@ ROOM_IDLE_RECHECK = 15
 ROOM_ACTIVE_WINDOW = 120
 
 
+def next_observation(store, default):
+    """One early recheck only when the same server-age gate is about to open."""
+    now = store.clock()
+    row = store.db.execute(
+        """SELECT count(*), min(CASE WHEN n.observed+1.2<=? THEN NULL
+                      WHEN l.updated>=l.created AND
+                           l.updated-l.clock_offset BETWEEN ? AND ?
+                      THEN min(n.observed+1.2, l.updated-l.clock_offset+0.55)
+                      ELSE n.observed+1.2 END)
+           FROM native_seen n LEFT JOIN native_latency l ON l.source=n.id
+           WHERE n.state='observing'""",
+        (now, now - 0.5, now + 0.5),
+    ).fetchone()
+    if not row[0]:
+        return default
+    # Keep the previous bounded cadence for old unsupported messages.
+    return min(default, max(0.15, row[1] - now)) if row[1] is not None else min(default, 1.2)
+
+
 async def discover(client, auth, config, choose=None):
     _, account = await auth.access()
     if config.account_id and config.account_id != account:
@@ -85,6 +104,10 @@ async def service_loop(root, config, s, stack):
     )
     s.pin(b)
     s.recover()
+    from .build_info import runtime_build
+    s.put("running_build", runtime_build())
+    s.put("room_scan_stats", {})
+    s.put("connection_stats", {})
     s.put("probe_session", {
         "start": s.clock(),
         "inbound_row": s.db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0],
@@ -113,6 +136,9 @@ async def service_loop(root, config, s, stack):
         client=IlinkClient(channel_version=config.channel_version),
         reply_window_seconds=config.reply_window_seconds, push_budget=config.push_budget,
     )
+    reader.on_wake = wake.set
+    out.media_wake = send_wake.set
+    out.push.instant_first = config.instant_first_push
     keep = Keepalive(s, config)
 
     def connection():
@@ -192,7 +218,12 @@ async def service_loop(root, config, s, stack):
             else:
                 presence.activity(ttl=ttl)
         elif kind == "calpico-message-add" and message.get("account_user_id") in reader.b.dot_members:
-            presence.stop(message.get("id"))
+            mid = message.get("id")
+            if isinstance(mid, str) and 0 < len(mid) <= 256:
+                if len(s.room_signals) >= 128:
+                    s.room_signals.pop(next(iter(s.room_signals)))
+                s.room_signals.setdefault(mid, s.clock())
+            presence.stop(mid)
         elif kind == "calpico-message-task-associated" or (
             kind == "calpico-message-update"
             and ("linked_tasks" in payload or "linked_tasks" in message or (
@@ -237,7 +268,7 @@ async def service_loop(root, config, s, stack):
                 sweep = force or time.monotonic() - last_sweep >= 1800
                 force = False
                 previous_head = s.get("head")
-                await reader.read(full=sweep)
+                await reader.read_live(full=sweep)
                 if not checked_room:
                     receive_wake.set()
                     cards_wake.set()
@@ -274,11 +305,8 @@ async def service_loop(root, config, s, stack):
                 active_window = ROOM_ACTIVE_WINDOW if live.connected else 900
                 active = last_active is not None and time.monotonic() - last_active < active_window
                 delay = 2 if active or waiting else ROOM_IDLE_RECHECK
-                due = s.db.execute("SELECT min(observed) FROM native_seen WHERE state='observing'").fetchone()[0]
-                if due is not None:
-                    # An old unsupported message can stay observing for 120 s.
-                    remaining = due + 1.2 - s.clock()
-                    delay = remaining if remaining > 0 else 1.2
+                if waiting:
+                    delay = next_observation(s, delay)
                 if read_for_event and not head_changed and not waiting:
                     # The socket notification can precede visibility in the room read.
                     delay = 1
@@ -347,7 +375,9 @@ async def service_loop(root, config, s, stack):
                     except OSError:
                         s.event("desktop_notification_failed")
                 s.put("wx_error", code)
-            await asyncio.sleep(0.2 if success else 5)
+            # Long polls already pace the loop. Bound rapid empty responses.
+            elapsed = time.monotonic() - health['wx']
+            await asyncio.sleep(max(0, 0.1 - elapsed) if success else 5)
 
     async def wait_event(trigger, seconds):
         try:
@@ -436,7 +466,7 @@ async def service_loop(root, config, s, stack):
                                   WHERE i.state='queued' ORDER BY m.rowid""").fetchall()
         ):
             if row["text"].strip().lower() in (
-                "/ping", "/debug",
+                "/ping", "/debug", "/w2d-speed",
                 "/help",
                 "/status",
                 "/resume",
@@ -450,6 +480,8 @@ async def service_loop(root, config, s, stack):
             s.put("heartbeat", s.clock())
             s.put("probe_runtime_tick", s.clock())
             s.put("socket", live.connected)
+            if hasattr(out.client, "connection_stats"):
+                s.put("connection_stats", out.client.connection_stats())
             if time.monotonic() - health["wx"] > 300 or (
                 not s.get("protocol_stop") and time.monotonic() - health["dot"] > 300
             ):
@@ -507,6 +539,7 @@ async def service_loop(root, config, s, stack):
             s.event("lifecycle_cleanup_timeout")
         await asyncio.gather(waiter, *jobs, return_exceptions=True)
         s.on_enqueue = None
+        await asyncio.gather(reader.close(), out.close())
         await http.close()
         s.put("socket", False)
         s.put("heartbeat", 0)

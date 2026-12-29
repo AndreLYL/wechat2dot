@@ -17,6 +17,11 @@ def render(status):
         f"失败：{out.get('failed', 0) + inbox.get('failed', 0)}"
     )
 
+    if status.get("version"):
+        build = status.get("running_build") or {}
+        message += f"\n原生桥 {build.get('version',status['version'])}"
+        if build.get("code"):
+            message += f" · {build['code']}"
     if out.get("uncertain"):
         message += "\n可能未送达，请到主对话查看。"
     if "push_used" in status:

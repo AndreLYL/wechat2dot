@@ -2,6 +2,9 @@
 
 import json
 import mimetypes
+import time
+
+from . import latency
 
 from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.store import MAX_INBOUND_BYTES
@@ -53,20 +56,23 @@ class Incoming:
                 await self.approve(mid, name, pieces[1])
             return True
         if len(pieces) != 1 or name not in (
-            "/status", "/debug",
+            "/status", "/debug", "/w2d-speed",
             "/pause",
             "/resume",
             "/help",
             "/ping",
         ):
             return False
+        if name == "/w2d-speed" and self.s.attachment_metadata(mid):
+            return False
         with self.s._transaction():
             if name in ("/pause", "/resume"):
                 self.s.put("paused", name == "/pause")
             notices = {
+                "/w2d-speed": "微信回环测试完成（原生桥，未调用 DOT）。",
                 "/pause": "已暂停房间同步。",
                 "/resume": "已恢复房间同步。",
-                "/help": "/debug 切换耗时显示，/status 查看状态，/pause 暂停，/resume 恢复，/ping 刷新连接。审批请按卡片上的命令操作。",
+                "/help": "/w2d-speed 回环测速，/debug 切换耗时显示，/status 查看状态，/pause 暂停，/resume 恢复，/ping 刷新连接。审批请按卡片上的命令操作。",
             }
             if name == "/debug":
                 enabled = not self.s.get("debug", False)
@@ -162,7 +168,7 @@ class Incoming:
         row = rows[0]
         for candidate in rows:
             if candidate["state"] == "queued" and candidate["text"].strip().lower() in (
-                "/status", "/debug",
+                "/status", "/debug", "/w2d-speed",
                 "/help",
                 "/ping",
                 "/resume",
@@ -235,6 +241,8 @@ class Incoming:
                 "UPDATE native_in SET state='sending',attempts=attempts+1 WHERE mid=?",
                 (mid,),
             )
+            latency.post_start(s, mid)
+        started = time.monotonic()
         try:
             request = (row["request_id"], b.account_id, file_ids)
             if quote.target:
@@ -255,6 +263,7 @@ class Incoming:
                     b.room_id, fallback_text or "[微信附件]", *request
                 )
         except (NotConnected, AuthUnavailable):
+            latency.post_end(s, mid, time.monotonic() - started, "not_connected")
             # The room POST was not written, or no access token was available to issue one.
             with s._transaction():
                 s.db.execute(
@@ -264,12 +273,15 @@ class Incoming:
                 s.event("dot_connect_retry", mid)
             return False
         except (NetworkError, DotProtocolError):
+            latency.post_end(s, mid, time.monotonic() - started, "unknown")
             s.event("dot_post_result_unknown", mid)
             self.finish(mid, "verify")
             raise
         except (AuthRequired, AccountChanged):
+            latency.post_end(s, mid, time.monotonic() - started, "auth")
             self.finish(mid, "queued")
             raise
+        latency.post_end(s, mid, time.monotonic() - started, str(r.status))
         s.put("last_dot_post", {"http": r.status, "time": s.clock()})
         if (
             r.status in (200, 201)

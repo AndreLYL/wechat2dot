@@ -48,6 +48,16 @@ class InteractionProbe(unittest.TestCase):
         )
         self.s.put("probe_runtime_tick", self.now)
 
+    def test_probe_uses_receipt_and_server_clock_without_extending_window(self):
+        self.prepare()
+        self.s.put("dot_clock_offset", 42)
+        with closing(probe._open(self.root, True)) as db:
+            db.execute("UPDATE notification_routes SET created_at=?", (self.now - 600 + probe.PROBE_TTL + 42,))
+            with self.assertRaises(probe.Unavailable):
+                probe.enqueue(db, self.now)
+            db.execute("UPDATE notification_routes SET created_at=?", (self.now + 42,))
+            self.assertTrue(probe.enqueue(db, self.now))
+
     def test_read_only_aggregates_and_does_not_open_worker(self):
         self.prepare()
         self.s.put(

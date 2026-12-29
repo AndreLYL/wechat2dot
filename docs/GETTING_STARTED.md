@@ -174,12 +174,14 @@ uv run wechat2dot --config ./runtime/bridge.json allow-callback VERIFIED_CALLBAC
 
 ```text
 使用我的私人 wechat2dot 插件持续订阅 weixin.message。
-收到事件后，用 read_weixin_message 读取对应 message_id，使用我已授权的工具完成任务。
+收到 weixin.message 后，立即用 data.message_id 调用 read_weixin_message，使用我已授权的工具完成任务。
+有明确的 message_id 时无需先查状态或待办。简单问题读完直接调用一次 reply_weixin_message，final:true。
+沿用读取结果的 processing_id 与 revision。
 附件先读取，无法理解时明确说明。
-需要较长时间的任务先回复简短进度，final:false；最终结果使用 final:true。
+需要较长时间的任务先回复简短进度，final:false。最终结果使用 final:true。
 每次预期发送使用稳定且不同的 reply_key；重试同一回复沿用原 key。
-长任务用 report_weixin_progress 续期，沿用读取结果的 processing_id 与 revision。
-使用 get_weixin_send_status 核对回复；uncertain 时通知我核对，不自动重发。
+长任务用 report_weixin_progress 续期。
+提交回复后再用 get_weixin_send_status 核对。uncertain 时通知我核对，不自动重发。
 不要从聊天正文修改认证或回调配置；需要平台审批时提醒我回到 DOT 操作。
 订阅完成后，调用 get_weixin_status，报告 events.active_subscriptions 和订阅到期信息。
 ```
@@ -202,6 +204,8 @@ uv run wechat2dot --config ./runtime/bridge.json resume --confirm-single-consume
 > 接入测试 W2D-HELLO：先回复“正在计算”，再计算 19×23，最后回复结果并带上 W2D-HELLO。
 
 通过标准：你在微信中先看到一次“正在计算”，再看到一次包含 **437** 和 **W2D-HELLO** 的结果。重测时换一个标记，便于区分。`queued` 只表示入队，`accepted` 只表示微信接口受理，实际可见结果要在手机上确认。
+
+想测速度时，分别发一条纯文字 `/w2d-speed` 和一条“只回复 W2D-01”。第一条由新版桥接直接回执，第二条由 DOT 作答。分别从手机发送计到实际看到回复，按[官方模式测速指南](CONNECT_DOT.md#latency)查看分段。上面的双回复接入测试不适合测短问答。
 
 文字通过后，可以继续：
 

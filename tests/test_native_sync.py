@@ -483,6 +483,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
         self.now = time.time()
         self.s.db.execute("UPDATE notification_routes SET created_at=?", (self.now - 1,))
+        # Match the simulated route and its local receipt after moving the fixture clock.
+        self.s.db.execute("UPDATE message_timeline SET at=? WHERE stage='received'", (self.now - 1,))
         self.s.put("probe_runtime_tick", self.now)
 
         def sample():

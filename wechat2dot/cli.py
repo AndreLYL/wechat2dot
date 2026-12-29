@@ -29,7 +29,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if not argv or argv[0] in {"--help", "-h"}:
         parser.print_help()
-        print("Use setup to connect a primary DOT. Legacy official commands use --config PATH.")
+        print("Use setup --mode native for the primary DOT room or setup --mode official for private Tunnel guidance. Tunnel commands use --config PATH.")
         return 0
     args, remaining = parser.parse_known_args(argv)
     if args.home:

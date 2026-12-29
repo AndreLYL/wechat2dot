@@ -280,12 +280,28 @@ class SDKAdapter:
             raise BridgeError("invalid_params")
         # These calls persist atomically under Store's lock. Running in a worker
         # thread lets protocol cancellation/stdio stay responsive to media work.
-        if params.name == "read_weixin_message":
+        if params.name in ("read_weixin_message", "reply_weixin_message", "reply_weixin_attachment"):
             dispatched_at, queued_at = self.bridge.store.clock(), time.perf_counter()
-            result = await anyio.to_thread.run_sync(self._read_tool, raw, dispatched_at, queued_at)
+            handler = self._read_tool if params.name == "read_weixin_message" else self._reply_tool
+            result = await anyio.to_thread.run_sync(handler, raw, dispatched_at, queued_at)
         else:
             result = await anyio.to_thread.run_sync(self.bridge._call, raw)
         return types.CallToolResult.model_validate(result)
+
+    def _reply_tool(self, raw, dispatched_at, queued_at):
+        # Record after queue admission and the sender wake so diagnostics
+        # cannot delay dispatch. The reply ID distinguishes progress and
+        # final calls even if the requests overlap.
+        queue_ms = round((time.perf_counter() - queued_at) * 1000, 3)
+        result = self.bridge._call(raw)
+        try:
+            if not result["isError"]:
+                from .timing import record
+                record(self.bridge.store, raw["arguments"]["message_id"], "reply_dispatch",
+                       at=dispatched_at, elapsed_ms=queue_ms, reply_id=result["structuredContent"]["reply_id"])
+        except Exception:
+            pass
+        return result
 
     def _read_tool(self, raw, dispatched_at, queued_at):
         # Capture thread entry before acquiring the Store lock. Persist both

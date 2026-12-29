@@ -28,6 +28,8 @@ def execute(name, argv):
     root = data_dir()
     p = argparse.ArgumentParser(prog="wechat2dot " + name)
     if name == "setup":
+        p.add_argument("--mode", choices=["native", "official"],
+                       help="Bind the primary room or show private Tunnel setup steps")
         p.add_argument("--no-browser", action="store_true")
         p.add_argument("--no-service", action="store_true")
         p.add_argument("--no-auto-ping", action="store_true")
@@ -40,9 +42,30 @@ def execute(name, argv):
         p.add_argument(
             "--bot-chat", help="Exact title of the already bound ClawBot conversation"
         )
+        options = p.parse_args(argv)
+        mode = options.mode
+        if mode is None and sys.stdin.isatty() and not (root / "config.toml").exists():
+            print("1  原生同步 · 电脑或云服务器，延续同一个 DOT 主对话")
+            print("2  私人 Tunnel · MCP Events，按微信来信触发任务，需账号权限")
+            try:
+                choice = input("选择接入方式 [1/2，回车选 1] ").strip()
+            except EOFError:
+                p.error("Use --mode native or --mode official")
+            if choice not in ("", "1", "2"):
+                p.error("请选择 1 或 2")
+            mode = "official" if choice == "2" else "native"
+        if mode == "official":
+            # Never migrate an existing Tunnel binding when showing this path.
+            print("私人 Tunnel 接入指引 · 未修改绑定或启动收信服务")
+            print("同一微信绑定只运行一个收信服务。已有部署请沿用原目录和密钥。")
+            print("首次安装请先确认 MCP Events、私人插件和 Tunnel 权限。")
+            print("服务器 Docker 部署见 docs/DOCKER_OFFICIAL.md，手动部署见 docs/GETTING_STARTED.md。")
+            print("wechat2dot init --directory ./runtime --tunnel-id YOUR_TUNNEL_ID --tunnel-client PATH_TO_CLIENT")
+            print("wechat2dot --config ./runtime/bridge.json doctor")
+            return 0
         from .setup_native import setup
 
-        return asyncio.run(setup(root, p.parse_args(argv)))
+        return asyncio.run(setup(root, options))
     if name == "official":
         from .cli import main
 
@@ -70,6 +93,7 @@ def execute(name, argv):
     if name == "status":
         p.add_argument("--json", action="store_true")
         p.add_argument("--latency", action="store_true")
+        p.add_argument("--recent", type=int, metavar="N", help="Redacted phase timings for the last 1-200 inputs and outputs")
         options = p.parse_args(argv)
         config = Config.load(root, required=False)
         if not (root / "state/bridge.sqlite3").exists():
@@ -86,6 +110,9 @@ def execute(name, argv):
                 if options.latency:
                     from .sync.latency import report
                     data["latency"] = report(s.db)
+                if options.recent is not None:
+                    from .sync.latency import recent
+                    data["recent"] = recent(s.db, options.recent)
         from .status import exit_code, render
         if options.json:
             import json
@@ -95,6 +122,9 @@ def execute(name, argv):
             if options.latency:
                 from .sync.latency import describe
                 print(describe(data.get("latency", {})))
+            if options.recent is not None:
+                import json
+                print(json.dumps(data.get("recent", {}),ensure_ascii=False,indent=2))
         return exit_code(data)
     if name == "uninstall":
         p.add_argument("--purge", action="store_true")

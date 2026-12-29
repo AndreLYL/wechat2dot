@@ -2,6 +2,9 @@
 
 import json
 import uuid
+import math
+
+from .route_clock import receipt
 
 from wechat_dot_bridge.message_format import MAX_TEXT_BYTES, MAX_TEXT_CHARS
 
@@ -64,6 +67,7 @@ def remaining_budget(store, budget, now):
 class PushQueue:
     def __init__(self, store, reply_window_seconds, budget):
         self.s = store
+        self.instant_first = False
         self.window = reply_window_seconds
         self.budget = budget
         store.put("push_budget", budget)
@@ -97,16 +101,24 @@ class PushQueue:
     def is_push(self, row, ctx, now):
         if row["id"] == (self.s.get("push_summary") or [None])[0]:
             return True
-        if now - ctx["created_at"] <= self.window:
-            stamp = row["stamp"]
-            if row["priority"] == 1:
-                offset = self.s.db.execute(
-                    "SELECT clock_offset FROM native_latency WHERE source=?",
-                    (row["source"],),
-                ).fetchone()
-                if offset and offset[0] is not None:
-                    stamp -= offset[0]
-            if stamp >= ctx["created_at"]:
+        stamp = row["stamp"]
+        offset = None
+        if row["priority"] == 1:
+            timing = self.s.db.execute(
+                "SELECT clock_offset FROM native_latency WHERE source=?",
+                (row["source"],),
+            ).fetchone()
+            if timing and timing[0] is not None and math.isfinite(timing[0]):
+                offset = timing[0]
+                stamp -= offset
+            elif timing:
+                # Unknown DOT offset: preserve the remote-to-remote comparison.
+                stamp = None
+        start = receipt(self.s, ctx, now, self.window, offset)
+        if start is not None:
+            if stamp is not None and stamp >= start:
+                return False
+            if stamp is None and row["stamp"] >= ctx["created_at"]:
                 return False
             released = self.s.db.execute(
                 "SELECT released_to FROM native_push_hold WHERE out_id=?", (row["id"],)
@@ -192,6 +204,22 @@ class PushQueue:
             (row["id"], row["source"]),
         ).fetchone()
         if not ready:
+            return [row]
+        # Opt-in, leading edge for an isolated live text only. A finite
+        # budget, a retry, a burst or a backlog keeps the regular merge path.
+        if (self.instant_first and self.budget is None and row["attempts"] == 0
+                and not row["retry"] and 0 <= now - ready[0] < 1
+                and db.execute(
+                    """SELECT 1 FROM native_latency WHERE source=?
+                       AND coalesce(updated,created)-clock_offset BETWEEN ? AND ?""",
+                    (row["source"], now - 15, now + 1),
+                ).fetchone()
+                and not db.execute("SELECT 1 FROM native_push_log WHERE at>? LIMIT 1", (now - 5,)).fetchone()
+                and not db.execute(
+                    """SELECT 1 FROM native_out WHERE id!=? AND priority=1
+                       AND state IN ('queued','waiting_context','sending') LIMIT 1""",
+                    (row["id"],),
+                ).fetchone()):
             return [row]
         deadline = ready[0] + 3
         if now < deadline:
@@ -295,10 +323,11 @@ def reserve_notification(store, claim):
     ).fetchone()
     route = ctx["context_id"]
     summary = store.get("push_notice_summary") or [None]
+    start = receipt(store, ctx, now, store.get("reply_window_seconds", 600))
     push = (
         summary[0] == mid
-        or now - ctx["created_at"] > store.get("reply_window_seconds", 600)
-        or (row["created_at"] < ctx["created_at"] and not (held and held[0] != route))
+        or start is None
+        or (row["created_at"] < start and not (held and held[0] != route))
     )
     remaining = remaining_budget(store, store.get("push_budget"), now)
     if push and (

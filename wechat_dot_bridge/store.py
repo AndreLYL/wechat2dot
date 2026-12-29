@@ -289,7 +289,9 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
             aliases=[rid for value in aliases if (rid:=reference_id(value))]
             received_at=message.get("received_at",self.clock())
             if not _timestamp(received_at):raise BridgeError("invalid_inbound_message")
-            normalized.append((source, peer, text, float(created_at), context, refs, quotes, aliases,received_at))
+            probe = (not self.native_messages and message.get("local_speed_probe") is True
+                     and text == "/w2d-speed" and not quotes and not refs)
+            normalized.append((source, peer, text, float(created_at), context, refs, quotes, aliases, received_at, probe))
         new_ids = []
         with self._transaction():
             binding = self._binding()
@@ -297,14 +299,14 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 raise BridgeError("account_identity_mismatch")
             if not binding["enabled"] or binding["status"] != "ready":
                 raise BridgeError("account_disabled")
-            previous_context = self._latest_context(binding)
+            previous_context = self._latest_context(binding) if normalized else None
             count = 0
-            if self.work_queue_limit is not None:
+            if self.work_queue_limit is not None and normalized:
                 count = self.db.execute(
-                    "SELECT count(*) FROM messages m JOIN message_work w ON w.message_id=m.id WHERE account=? AND peer=? AND w.state!='completed'",
+                    "SELECT count(*) FROM message_work w CROSS JOIN messages m ON m.id=w.message_id WHERE account=? AND peer=? AND w.state!='completed'",
                     (binding["id"], binding["owner"])).fetchone()[0]
             added = 0
-            for source, peer, text, created_at, context, refs, quotes, aliases,received_at in normalized:
+            for source, peer, text, created_at, context, refs, quotes, aliases, received_at, probe in normalized:
                 if peer != binding["owner"]:
                     raise BridgeError("owner_identity_mismatch")
                 identifier = _opaque_id(binding["id"], peer, source)
@@ -312,7 +314,7 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                                    "SELECT 1 FROM retired_messages WHERE id=? LIMIT 1",
                                    (identifier, identifier)).fetchone():
                     continue
-                if self.work_queue_limit is not None and count + added >= self.work_queue_limit:
+                if self.work_queue_limit is not None and not probe and count >= self.work_queue_limit:
                     raise BridgeError("inbox_full")
                 from .message_format import partial_quote
                 cached_aids, quote_states = [], []
@@ -378,14 +380,30 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 self._ingest_attachments(binding, identifier, [ref for ref in refs if media_identity(ref) is None or media_identity(ref) not in cached_refs])
                 for aid in cached_aids:
                     self.db.execute("INSERT OR IGNORE INTO attachment_links VALUES(?,?)", (identifier,aid))
+                if probe:
+                    # Commit the command, reply, completed work and cursor in
+                    # one transaction. Neither Events nor a replay can race it.
+                    try:
+                        self._queue_reply_locked(identifier, "【桥接测速】只经过微信与桥接服务，未调用 DOT。", "local_speed_probe")
+                    except BridgeError as exc:
+                        if exc.code != "send_queue_full":
+                            raise
+                        # A saturated outbox must not block fresh contexts or
+                        # accidentally route a local command to the agent.
+                        self._transition_work(identifier, active=False, completed=True)
+                        trace(self, identifier, "local_probe", outcome="send_queue_full")
+                    else:
+                        trace(self, identifier, "local_probe", outcome="queued")
+                else:
+                    count += 1
                 added += 1
                 new_ids.append(identifier)
-            latest_context = self._latest_context(binding)
+            latest_context = self._latest_context(binding) if new_ids else previous_context
             if latest_context and (previous_context is None or latest_context["id"] != previous_context["id"]):
                 self.db.execute(
                     "UPDATE replies SET status='queued',error=NULL WHERE status='context_required' AND attempts<3 "
                     "AND (context_id IS NULL OR context_id!=?) AND (context_hash IS NULL OR context_hash!=?) "
-                    "AND message_id IN (SELECT id FROM messages WHERE account=? AND peer=?)",
+                    "AND EXISTS (SELECT 1 FROM messages m WHERE m.id=replies.message_id AND m.account=? AND m.peer=?)",
                     (latest_context["id"], token_digest(latest_context["context_token"]), binding["id"], binding["owner"]))
             self.db.execute("UPDATE binding SET cursor=?,last_error=NULL WHERE id=?", (cursor, binding["id"]))
             if latest_context and latest_context["id"] in new_ids:
@@ -467,7 +485,7 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
         with self.lock:
             binding = self._binding()
             rows = self.db.execute(
-                "SELECT m.id,m.created_at FROM messages m JOIN message_work w ON w.message_id=m.id "
+                "SELECT m.id,m.created_at FROM message_work w CROSS JOIN messages m ON m.id=w.message_id "
                 "WHERE account=? AND peer=? AND w.state!='completed' "
                 "ORDER BY m.created_at,m.rowid LIMIT ?", (binding["id"], binding["owner"], limit)).fetchall()
             return [{"message_id": row["id"], "created_at": row["created_at"]} for row in rows]
@@ -479,50 +497,57 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
         if size is None or size > MAX_REPLY_BYTES or (not text.strip() and attachment_id is None):
             raise BridgeError("invalid_reply_text")
         with self._transaction():
-            binding = self._binding()
-            self._message(message_id, binding)
-            if reply_key is not None and (not isinstance(reply_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reply_key)):
-                raise BridgeError("invalid_reply_key")
-            if attachment_id is not None:
-                self.read_attachment(attachment_id)
-            if message_ids is not None:
-                self._work_members(message_id, message_ids)
-            work_scope = json.dumps(sorted(message_ids)) if message_ids is not None else None
-            identity = json.dumps([message_id, reply_key if reply_key is not None else text, reply_key is not None] + ([attachment_id] if attachment_id and reply_key is None else []), ensure_ascii=False)
-            client_id = "dot_reply_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
-            if reply_key is None:
-                existing = self.db.execute("SELECT text,client_id,attachment_id,final,work_scope FROM replies WHERE message_id=? AND text=? AND attachment_id IS ? ORDER BY rowid LIMIT 1", (message_id, text, attachment_id)).fetchone()
-            else:
-                existing = self.db.execute("SELECT text,client_id,attachment_id,final,work_scope FROM replies WHERE message_id=? AND client_id=?", (message_id, client_id)).fetchone()
-            if existing:
-                if existing["text"] != text or existing["attachment_id"] != attachment_id:
-                    raise BridgeError("reply_key_conflict")
-                if bool(existing["final"]) != final or existing['work_scope'] != work_scope:
-                    raise BridgeError("reply_key_conflict")
-                client_id = existing["client_id"]
-            else:
-                if not binding["enabled"] or binding["status"] != "ready":
-                    raise BridgeError("account_disabled")
-                queued = self.db.execute(
-                    "SELECT count(*) FROM replies r JOIN messages m ON m.id=r.message_id "
-                    "WHERE r.status IN ('queued','sending','context_required','auth_required') "
-                    "AND m.account=? AND m.peer=?", (binding["id"], binding["owner"])).fetchone()[0]
-                if queued >= MAX_QUEUED_REPLIES:
-                    raise BridgeError("send_queue_full")
-                self.db.execute(
-                    "INSERT INTO replies(message_id,text,client_id,status,created_at,attachment_id,is_notice,final,work_scope) VALUES(?,?,?,'queued',?,?,?,?,?)",
-                    (message_id, text, client_id, self.clock(), attachment_id,int(notice),int(final),work_scope))
-                from .message_format import split_text
-                for part, chunk in enumerate(split_text(text) if text else []):
-                    self.db.execute("INSERT INTO reply_parts(reply_id,part,text) VALUES(?,?,?)", (client_id, part, chunk))
-                if attachment_id:
-                    self.db.execute("INSERT INTO reply_parts(reply_id,part,text,kind) VALUES(?,?,'','media')", (client_id,len(split_text(text)) if text else 0))
-                if not notice:
-                    self._transition_work(message_id, active=not final, completed=final, message_ids=message_ids, processing_id=processing_id, revision=revision, new_reply=True)
-                    self.db.execute("UPDATE messages SET state='reply_committed' WHERE id=?", (message_id,))
-                    from .timing import record as trace
-                    trace(self,message_id,"reply_queued",reply_id=client_id)
+            client_id = self._queue_reply_locked(message_id, text, reply_key, attachment_id, final, notice,
+                                                 message_ids=message_ids, processing_id=processing_id, revision=revision)
         return self.send_status(message_id, client_id)
+
+    def _queue_reply_locked(self, message_id, text, reply_key, attachment_id=None, final=True, notice=False,
+                            *, message_ids=None, processing_id=None, revision=None):
+        """Queue prevalidated text inside the caller's write transaction."""
+        binding = self._binding()
+        self._message(message_id, binding)
+        if reply_key is not None and (not isinstance(reply_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reply_key)):
+            raise BridgeError("invalid_reply_key")
+        if attachment_id is not None:
+            self.read_attachment(attachment_id)
+        if message_ids is not None:
+            self._work_members(message_id, message_ids)
+        work_scope = json.dumps(sorted(message_ids)) if message_ids is not None else None
+        identity = json.dumps([message_id, reply_key if reply_key is not None else text, reply_key is not None] + ([attachment_id] if attachment_id and reply_key is None else []), ensure_ascii=False)
+        client_id = "dot_reply_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        if reply_key is None:
+            existing = self.db.execute("SELECT text,client_id,attachment_id,final,work_scope FROM replies WHERE message_id=? AND text=? AND attachment_id IS ? ORDER BY rowid LIMIT 1", (message_id, text, attachment_id)).fetchone()
+        else:
+            existing = self.db.execute("SELECT text,client_id,attachment_id,final,work_scope FROM replies WHERE message_id=? AND client_id=?", (message_id, client_id)).fetchone()
+        if existing:
+            if existing["text"] != text or existing["attachment_id"] != attachment_id:
+                raise BridgeError("reply_key_conflict")
+            if bool(existing["final"]) != final or existing['work_scope'] != work_scope:
+                raise BridgeError("reply_key_conflict")
+            client_id = existing["client_id"]
+        else:
+            if not binding["enabled"] or binding["status"] != "ready":
+                raise BridgeError("account_disabled")
+            queued = self.db.execute(
+                "SELECT count(*) FROM replies r CROSS JOIN messages m ON m.id=r.message_id "
+                "WHERE r.status IN ('queued','sending','context_required','auth_required') "
+                "AND m.account=? AND m.peer=?", (binding["id"], binding["owner"])).fetchone()[0]
+            if queued >= MAX_QUEUED_REPLIES:
+                raise BridgeError("send_queue_full")
+            self.db.execute(
+                "INSERT INTO replies(message_id,text,client_id,status,created_at,attachment_id,is_notice,final,work_scope) VALUES(?,?,?,'queued',?,?,?,?,?)",
+                (message_id, text, client_id, self.clock(), attachment_id,int(notice),int(final),work_scope))
+            from .message_format import split_text
+            for part, chunk in enumerate(split_text(text) if text else []):
+                self.db.execute("INSERT INTO reply_parts(reply_id,part,text) VALUES(?,?,?)", (client_id, part, chunk))
+            if attachment_id:
+                self.db.execute("INSERT INTO reply_parts(reply_id,part,text,kind) VALUES(?,?,'','media')", (client_id,len(split_text(text)) if text else 0))
+            if not notice:
+                self._transition_work(message_id, active=not final, completed=final, message_ids=message_ids, processing_id=processing_id, revision=revision, new_reply=True)
+                self.db.execute("UPDATE messages SET state='reply_committed' WHERE id=?", (message_id,))
+                from .timing import record as trace
+                trace(self,message_id,"reply_queued",reply_id=client_id)
+        return client_id
 
     def send_status(self, message_id, reply_id=None):
         with self.lock:
@@ -572,7 +597,6 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 "UPDATE replies SET status='sending',error=NULL,context_id=?,context_hash=?,attempts=attempts+1 WHERE client_id=?",
                 (context["id"], token_digest(context["context_token"]), row["client_id"]))
             part = self.db.execute("SELECT part,text,kind FROM reply_parts WHERE reply_id=? AND accepted=0 ORDER BY part LIMIT 1", (row["client_id"],)).fetchone()
-            remaining = self.db.execute("SELECT count(*) FROM reply_parts WHERE reply_id=? AND accepted=0", (row["client_id"],)).fetchone()[0]
             if not row["is_notice"]:
                 from .timing import record as trace
                 trace(self,row["message_id"],"send_start",reply_id=row["client_id"])
@@ -690,7 +714,7 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
             pending, counts = 0, {}
             if binding:
                 pending = self.db.execute(
-                    "SELECT count(*) FROM messages m JOIN message_work w ON w.message_id=m.id WHERE account=? AND peer=? AND w.state!='completed'",
+                    "SELECT count(*) FROM message_work w CROSS JOIN messages m ON m.id=w.message_id WHERE account=? AND peer=? AND w.state!='completed'",
                     (binding["id"], binding["owner"])).fetchone()[0]
                 rows = self.db.execute(
                     "SELECT r.status,count(*) AS n FROM replies r JOIN messages m ON m.id=r.message_id "
@@ -721,7 +745,7 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 "age_seconds": max(0,int(self.clock()-r["created_at"])), "work": self._work_value(r)}
                 for r in self.db.execute("""SELECT m.id,m.created_at,w.*,
                 (w.read_at IS NOT NULL OR EXISTS(SELECT 1 FROM tool_calls t WHERE t.message_id=m.id AND t.name='read_weixin_message' AND t.outcome='ok')) AS was_read
-                FROM messages m JOIN message_work w ON w.message_id=m.id
+                FROM message_work w CROSS JOIN messages m ON m.id=w.message_id
                 WHERE w.state!='completed' AND m.account=? AND m.peer=? ORDER BY m.rowid LIMIT 20""", scope)]
             from .operations import diagnostics
             result["diagnostics"] = diagnostics(self)

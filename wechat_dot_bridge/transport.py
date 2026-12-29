@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .send_recovery import retry_delay
 from .errors import BridgeError
 from wechat2dot import DEFAULT_CHANNEL_VERSION, __version__
-from .net_transport import DNS_SLOTS, NetworkFailure, PinnedRequest, lifecycle_stop, presence_stop, resolve_addresses_with_ttl
+from .net_transport import DNS_SLOTS, IdleHTTPS, NetworkFailure, PinnedRequest, lifecycle_stop, presence_stop, resolve_addresses_with_ttl
 
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
@@ -31,6 +31,7 @@ MAX_CONTEXT_BYTES = 16384
 MAX_CURSOR_BYTES = 65536
 DNS_TIMEOUT_SECONDS = 10.0
 MAX_ILINK_DNS_TTL = 60
+_SHORT_PATHS = ("/ilink/bot/getconfig", "/ilink/bot/sendtyping", "/ilink/bot/sendmessage")
 _DNS_SLOTS = DNS_SLOTS
 NETWORK_DNS = "system"
 _ID = re.compile(r"[A-Za-z0-9@._-]{1,128}\Z")
@@ -152,6 +153,13 @@ class IlinkClient:
         self.connection_lock = threading.Lock()
         self.resolved = {}
         self._dns_cache = None
+        self._short_posts = IdleHTTPS()
+        self._counts = dict(short_requests=0, short_reused=0, send_requests=0, send_reused=0)
+
+    def connection_stats(self):
+        """Completed short HTTP exchanges in this process, including HTTP rejections."""
+        with self.connection_lock:
+            return dict(self._counts)
 
     def _address(self, host):
         # libc owns caching for system DNS. It does not expose an answer TTL.
@@ -169,9 +177,26 @@ class IlinkClient:
                 self._dns_cache = (host, address, started + min(ttl, MAX_ILINK_DNS_TTL))
         return address
 
+    def _post_scope(self, path, binding, host, address):
+        # Never pool a long poll, media transfer, lifecycle or shutdown request.
+        if path not in _SHORT_PATHS:
+            return None
+        dns, expiry = NETWORK_DNS, None
+        if dns == "google":
+            with self.connection_lock:
+                entry = self._dns_cache
+            if not entry or entry[:2] != (host, address) or time.monotonic() >= entry[2]:
+                return None
+            expiry = entry[2]
+        # No token material in the idle connection's identity. A rotation
+        # or a changed binding always gets a freshly verified TLS session.
+        auth = hashlib.sha256(binding["token"].encode("ascii")).digest()
+        return binding["id"], binding["owner"], auth, dns, expiry
+
     def cancel(self):
         with self.connection_lock:
             connections = list(self.connections)
+        self._short_posts.close()
         for connection in connections:
             connection.cancel()
 
@@ -211,10 +236,20 @@ class IlinkClient:
         try:
             encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             headers = self._headers(binding)
-            connection = PinnedRequest(host, _pinned_address(address), timeout)
+            scope = self._post_scope(path, binding, host, address)
+            connection = PinnedRequest(host, _pinned_address(address), timeout,
+                                       idle=self._short_posts, scope=scope)
             with self.connection_lock:
                 self.connections.add(connection)
             response = connection.execute("POST", path, encoded, headers, MAX_RESPONSE_BYTES, {200})
+            if path in _SHORT_PATHS:
+                reused = int(getattr(connection, "reused", False) is True)
+                with self.connection_lock:
+                    self._counts["short_requests"] += 1
+                    self._counts["short_reused"] += reused
+                    if path == "/ilink/bot/sendmessage":
+                        self._counts["send_requests"] += 1
+                        self._counts["send_reused"] += reused
             if path == "/ilink/bot/sendmessage" and response.status == 429:
                 error = BridgeError("http_rate_limited")
                 error.retry_delay = retry_delay(response.header("retry-after"), self.clock())
@@ -582,7 +617,15 @@ def _normalize_message(
         return None
     from .message_format import reference_id
     aliases=list(dict.fromkeys(r for value in [message.get("message_id"), *(item.get("msg_id") for item in items)] if (r:=reference_id(value))))
-    return {"aliases":aliases,"source_id": source_id, "peer": binding["owner"], "text": text,
+    # Only an explicit owner text may select the official loopback. A
+    # transcript or quoted message can normalize to exactly the same string.
+    probe = (not native_messages and text == "/w2d-speed" and len(items) == 1
+             and items[0]["type"] == 1 and "ref_msg" not in items[0] and "ref_msg" not in message
+             and set(items[0]["text_item"]) == {"text"} and "media" not in items[0]
+             and not any(not isinstance(k, str) or k.endswith("_item") and k != "text_item" for k in items[0])
+             and not attachments and not quotes)
+    return {**({"local_speed_probe": True} if probe else {}),
+            "aliases":aliases,"source_id": source_id, "peer": binding["owner"], "text": text,
             "created_at": created_at, "context_token": context or None, "attachments": attachments, "quotes": quotes}
 
 

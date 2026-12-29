@@ -11,6 +11,7 @@ import json
 import logging
 import queue
 import re
+import select
 import socket
 import ssl
 import threading
@@ -38,6 +39,7 @@ class NetworkAbort(NetworkFailure):
 
 _active_lock = threading.Lock()
 _active_requests = set()
+_idle_clients = set()
 _cancellation = threading.Event()
 DNS_SLOTS = threading.BoundedSemaphore(4)
 DNS_TIMEOUT = 10.0
@@ -54,6 +56,9 @@ def cancel_all():
     with _active_lock:
         _cancellation.set()
         requests = list(_active_requests)
+        idle = list(_idle_clients)
+    for client in idle:
+        client.close()
     for active in requests:
         if not active._presence_cleanup:
             active.cancel()
@@ -258,7 +263,10 @@ class _DeadlineStream(httpcore.NetworkStream):
     def read(self, max_bytes, timeout=None):
         self.backend.phase = "response_read" if self.backend.request_written else "request_write"
         self.sock.settimeout(self.backend.remaining(timeout))
-        return self.sock.recv(max_bytes)
+        chunk = self.sock.recv(max_bytes)
+        if self.backend.frame is not None:
+            self.backend.frame.observe(chunk)
+        return chunk
 
     def write(self, buffer, timeout=None):
         self.backend.phase = "request_write"
@@ -303,6 +311,13 @@ class _DeadlineStream(httpcore.NetworkStream):
             return getattr(self.sock, "_sslobj", None)
         if info == "socket":
             return self.sock
+        if info == "is_readable":
+            # A FIN, buffered TLS data, or an uncheckable descriptor makes
+            # an idle connection unusable. Never probe by writing a request.
+            try:
+                return bool(self.sock.pending() or select.select([self.sock], [], [], 0)[0])
+            except (AttributeError, OSError, ValueError, TypeError):
+                return True
         return None
 
 
@@ -310,7 +325,10 @@ class _PinnedBackend(httpcore.NetworkBackend):
     def __init__(self, hostname, addresses, proxy, timeout):
         self.hostname, self.addresses = hostname, checked_addresses(addresses)
         self.proxy_port = proxy_port(proxy)
-        self.deadline = time.monotonic() + timeout
+        self.created = time.monotonic()
+        self.deadline = self.created + timeout
+        self.frame = None
+        self.reused = False
         self.expired = threading.Event()
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
@@ -364,6 +382,7 @@ class _PinnedBackend(httpcore.NetworkBackend):
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         self.phase = "connect"
+        self.reused = False
         if self.proxy_port is not None:
             if host != "127.0.0.1" or port != self.proxy_port:
                 raise NetworkFailure("network")
@@ -380,6 +399,13 @@ class _PinnedBackend(httpcore.NetworkBackend):
             try:
                 raw.settimeout(self.remaining(timeout))
                 raw.connect(address)
+                # Match HTTPCore's default TCP backend. Headers and a small
+                # request body can arrive in separate writes; avoid waiting
+                # for a delayed ACK before transmitting the second one.
+                try:
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (AttributeError, OSError):
+                    pass
                 self.remaining(timeout)
                 return _DeadlineStream(raw, self)
             except TimeoutError:
@@ -404,33 +430,180 @@ class NetworkResponse:
         return None
 
 
+class _ResponseBoundary:
+    """Additional keep-alive eligibility check; HTTPCore still parses HTTP.
+
+    A second unsolicited response could already be in the HTTP parser's
+    buffer, invisible to socket readiness probes. Pool only plain, completely
+    consumed, length-delimited responses with no surplus bytes. Retain at
+    most three bytes while looking for the header terminator.
+    """
+
+    def __init__(self):
+        self.tail = b""
+        self.size = None
+
+    def observe(self, chunk):
+        if self.size is not None:
+            self.size += len(chunk)
+            return
+        block = self.tail + chunk
+        end = block.find(b"\r\n\r\n")
+        if end == -1:
+            self.tail = block[-3:]
+        else:
+            self.tail = b""
+            self.size = len(block) - end - 4
+
+    def complete(self, response):
+        lengths = []
+        for name, value in response.headers:
+            if name.lower() == b"content-length":
+                lengths.append(value)
+            if name.lower() == b"transfer-encoding":
+                return False
+        return (response.status == 200 and self.size == len(response.body)
+                and lengths == [str(self.size).encode("ascii")])
+
+
+@dataclass(frozen=True, repr=False)
+class _IdleEntry:
+    key: tuple
+    backend: _PinnedBackend
+    pool: httpcore.ConnectionPool
+    until: float
+    timer: threading.Timer
+
+
+class IdleHTTPS:
+    """A single unshared idle connection for one client's short POSTs.
+
+    A checkout never queues. Simultaneous requests use distinct pools, each
+    with its own deadline and cancellation owner. The last returned idle
+    connection replaces the previous one. No request or header is cached.
+    """
+
+    IDLE_SECONDS = 4.0
+    MAX_AGE = 30.0
+
+    def __init__(self):
+        self._entry = None
+        self._generation = 0
+
+    def _pop(self):
+        entry, self._entry = self._entry, None
+        _idle_clients.discard(self)
+        if entry:
+            entry.timer.cancel()
+        return entry
+
+    def close(self):
+        with _active_lock:
+            self._generation += 1
+            entry = self._pop()
+        if entry:
+            entry.pool.close()
+
+    def _expire(self, timer):
+        with _active_lock:
+            if not self._entry or self._entry.timer is not timer:
+                return
+            entry = self._pop()
+        entry.pool.close()
+
+    def take(self, key):
+        with _active_lock:
+            generation, entry = self._generation, self._pop()
+        if entry:
+            if entry.key == key and time.monotonic() < entry.until:
+                return generation, entry.backend, entry.pool
+            entry.pool.close()
+        return generation, None, None
+
+    def put(self, key, generation, backend, pool, token):
+        now = time.monotonic()
+        until = min(now + self.IDLE_SECONDS, backend.created + self.MAX_AGE)
+        if now >= until:
+            return False
+        timer = threading.Timer(until - now, lambda: self._expire(timer))
+        timer.daemon = True
+        with _active_lock:
+            if generation != self._generation or token is not _cancellation or token.is_set():
+                return False
+            # A failed cleanup timer must not turn a successful send into
+            # an uncertain result. The caller closes the socket instead.
+            try:
+                timer.start()
+            except (OSError, RuntimeError):
+                return False
+            previous = self._pop()
+            self._entry = _IdleEntry(key, backend, pool, until, timer)
+            _idle_clients.add(self)
+        if previous:
+            previous.pool.close()
+        return True
+
+
 class PinnedRequest:
     """One cancellable, bounded exchange; created after caller authorization/DNS."""
 
-    def __init__(self, hostname, addresses, timeout, proxy=None):
+    def __init__(self, hostname, addresses, timeout, proxy=None, *, idle=None, scope=None):
         self.backend = _PinnedBackend(hostname, addresses, proxy, timeout)
         self.timeout, self.hostname, self.proxy = timeout, hostname, proxy
         self.cancellation = cancellation_token()
         self._presence_cleanup = False
+        self._lease_lock = threading.Lock()
+        self._retired = False
+        self._started = False
+        self.reused = False
+        self._pool = None
+        self._idle = idle if proxy is None and scope is not None else None
+        if self._idle is not None:
+            self._key = (self.cancellation, hostname, tuple(self.backend.addresses), scope)
+            self._generation, previous, self._pool = idle.take(self._key)
+            if previous is not None:
+                previous.deadline = self.backend.deadline
+                previous.phase = "connect"
+                previous.request_written = False
+                # If HTTPCore finds a readable/closed stream before writing,
+                # a fresh connect resets this flag. Count actual reuse only.
+                previous.reused = True
+                self.backend = previous
+            self.backend.frame = _ResponseBoundary()
+
+    def _abort(self, cancelled=False):
+        # A previous timer/cancel_all snapshot must never abort a new lease.
+        with self._lease_lock:
+            if not self._retired:
+                self.backend.abort(cancelled=cancelled)
 
     def cancel(self):
-        self.backend.abort(cancelled=True)
+        self._abort(cancelled=True)
 
     def execute(self, method, target, body, headers, max_response, body_statuses=None):
+        with self._lease_lock:
+            if self._started:
+                raise NetworkFailure("network")
+            self._started = True
+
         def trace(event, _info):
             # HTTPCore can read a response after suppressing a partial write
             # error. Only its complete-body event proves the request was sent.
             if event == "http11.send_request_body.complete":
                 self.backend.request_written = True
 
-        timer = threading.Timer(self.timeout, self.backend.abort)
+        timer = threading.Timer(self.timeout, self._abort)
         timer.daemon = True
-        timer.start()
+        pool, self._pool, reusable = self._pool, None, False
         previous = getattr(_private_request, "active", False)
         _private_request.active = True
         with _active_lock:
             _active_requests.add(self)
         try:
+            try:
+                timer.start()
+            except (OSError, RuntimeError):
+                raise NetworkFailure("network", phase="connect") from None
             if self.cancellation.is_set():
                 raise NetworkAbort()
             self.backend.remaining()
@@ -442,10 +615,12 @@ class PinnedRequest:
             request_headers = {key: value for key, value in headers.items() if key.lower() != "host"}
             request_headers["Host"] = self.hostname
             request_headers["Accept-Encoding"] = "identity"
-            kwargs = {"ssl_context": ssl.create_default_context(), "network_backend": self.backend,
-                      "max_connections": 1, "max_keepalive_connections": 0, "http2": False, "retries": 0}
-            pool = httpcore.HTTPProxy(self.proxy, **kwargs) if self.proxy else httpcore.ConnectionPool(**kwargs)
-            with pool, pool.stream(method, url, headers=request_headers, content=body,
+            if pool is None:
+                kwargs = {"ssl_context": ssl.create_default_context(), "network_backend": self.backend,
+                          "max_connections": 1, "max_keepalive_connections": int(self._idle is not None),
+                          "http2": False, "retries": 0}
+                pool = httpcore.HTTPProxy(self.proxy, **kwargs) if self.proxy else httpcore.ConnectionPool(**kwargs)
+            with pool.stream(method, url, headers=request_headers, content=body,
                                    extensions={"sni_hostname": self.hostname,
                                                "trace": trace,
                                                "timeout": {key: self.timeout for key in ("connect", "read", "write", "pool")}}) as response:
@@ -463,7 +638,11 @@ class PinnedRequest:
                             raise NetworkFailure("response_too_large")
                         data.extend(chunk)
                 self.backend.remaining()
-                return NetworkResponse(response.status, bytes(data), tuple(response.headers))
+                result = NetworkResponse(response.status, bytes(data), tuple(response.headers))
+            self.reused = self.backend.reused
+            reusable = (self._idle is not None and self.backend.request_written
+                        and self.backend.frame.complete(result))
+            return result
         except NetworkFailure as error:
             if self.backend.cancelled.is_set() or self.cancellation.is_set():
                 raise NetworkAbort() from None
@@ -497,14 +676,23 @@ class PinnedRequest:
             raise NetworkFailure("timeout" if self.backend.expired.is_set() else "network",
                                  phase=self.backend.phase) from None
         finally:
-            _private_request.active = previous
-            with _active_lock:
-                _active_requests.discard(self)
             timer.cancel()
-            with self.backend.lock:
-                sockets = list(self.backend.sockets)
-            for sock in sockets:
-                self.backend.release(sock)
+            with self._lease_lock:
+                self._retired = True
+            try:
+                cached = (reusable and not self.backend.expired.is_set() and self.backend.sockets
+                          and self._idle.put(self._key, self._generation, self.backend, pool, self.cancellation))
+                if not cached:
+                    if pool is not None:
+                        pool.close()
+                    with self.backend.lock:
+                        sockets = list(self.backend.sockets)
+                    for sock in sockets:
+                        self.backend.release(sock)
+            finally:
+                _private_request.active = previous
+                with _active_lock:
+                    _active_requests.discard(self)
 
 
 def request(hostname, addresses, method, target, body, headers, *, timeout,

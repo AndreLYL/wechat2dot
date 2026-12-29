@@ -159,6 +159,17 @@ class Events:
         # read-only Events view must not commit another caller's transaction.
         if recover_inflight:
             with self.store._transaction():
+                # Optional, additive query indexes for the runtime only. Keep
+                # old state files readable by earlier releases and the native
+                # migrator. Diagnostic views never install or require them.
+                for index in (
+                    "event_open_work ON message_work(message_id) WHERE state!='completed'",
+                    "event_due ON deliveries(status,subscription_id,next_attempt)",
+                    "event_attachments ON attachments(message_id,status)",
+                    "event_media ON attachments(account,peer) WHERE status='pending'",
+                    "event_context ON messages(account,peer,created_at) WHERE context_token IS NOT NULL",
+                ):
+                    self.store.db.execute("CREATE INDEX IF NOT EXISTS " + index)
                 # A claim interrupted by process exit is not a confirmed
                 # callback failure. Keep its immutable event identity/body and
                 # restore the retry budget reserved by that incomplete claim.
@@ -183,7 +194,7 @@ class Events:
         self.store.db.execute("INSERT INTO event_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     def event_definition(self):
-        return {"name": EVENT_NAME, "description": "A new message from the bound owner: text, image, file, video or voice. Read the message by its ID and process its attachment metadata; follow the owner request to reply or return attachments.",
+        return {"name": EVENT_NAME, "description": "A new message from the bound owner: text, image, file, video or voice. Call read_weixin_message immediately with this message_id. No list or status lookup is needed. Check attachment metadata and follow the owner request. For simple tasks send one final reply.",
                 "delivery": ["webhook"], "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
                 "payloadSchema": {"type": "object", "properties": {"message_id": {"type": "string"}},
                                   "required": ["message_id"], "additionalProperties": False}}
@@ -365,13 +376,20 @@ class Events:
                         self._end()
                         return False
                     self.store.db.execute("""UPDATE deliveries SET status='cancelled',error='reply_committed'
-                        WHERE status IN ('pending','retry') AND message_id IN
-                        (SELECT message_id FROM message_work WHERE state='completed')""")
-                    rows = self.store.db.execute("""SELECT id,created_at FROM messages m WHERE rowid>? AND account=? AND peer=?
-                        AND NOT EXISTS (SELECT 1 FROM message_work w WHERE w.message_id=m.id AND w.state='completed')
-                        AND NOT EXISTS (SELECT 1 FROM attachments a WHERE (a.message_id=m.id OR EXISTS(SELECT 1 FROM attachment_links l WHERE l.message_id=m.id AND l.attachment_id=a.id)) AND a.status IN ('pending','downloading'))
+                        WHERE status IN ('pending','retry') AND EXISTS
+                        (SELECT 1 FROM message_work w WHERE w.message_id=deliveries.message_id AND w.state='completed')""")
+                    # Drive the join from the bounded unfinished set. A message
+                    # and its work row are committed together. Check direct and
+                    # quoted media separately so both paths use their indexes.
+                    rows = self.store.db.execute("""SELECT m.id,m.created_at
+                        FROM message_work w CROSS JOIN messages m ON m.id=w.message_id
+                        WHERE w.state!='completed' AND m.rowid>? AND m.account=? AND m.peer=?
                         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.subscription_id=? AND d.message_id=m.id)
-                        ORDER BY rowid LIMIT 100""", (subscription[5], binding["id"], binding["owner"], subscription[0])).fetchall()
+                        AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id=m.id
+                                        AND a.status IN ('pending','downloading'))
+                        AND NOT EXISTS (SELECT 1 FROM attachment_links l JOIN attachments a ON a.id=l.attachment_id
+                                        WHERE l.message_id=m.id AND a.status IN ('pending','downloading'))
+                        ORDER BY m.rowid LIMIT 100""", (subscription[5], binding["id"], binding["owner"], subscription[0])).fetchall()
                     for message_id, created_at in rows:
                         event_id = "evt_" + hashlib.sha256((subscription[0] + ":" + message_id).encode()).hexdigest()
                         body = _json_bytes({"eventId": event_id, "name": EVENT_NAME, "timestamp": _iso(created_at),

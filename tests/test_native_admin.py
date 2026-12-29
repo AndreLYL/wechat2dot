@@ -36,6 +36,42 @@ class Operators(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
+    def test_tunnel_guide_is_side_effect_free(self):
+        for args in (["setup", "--mode", "official"], ["setup"]):
+            with (
+                patch("sys.stdin.isatty", return_value=True),
+                patch("builtins.input", return_value="2"),
+                patch("wechat2dot.setup_native.setup") as bind,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(main(args), 0)
+                bind.assert_not_called()
+            self.assertIn("docs/DOCKER_OFFICIAL.md", out.getvalue())
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_existing_install_and_non_interactive_setup_do_not_prompt(self):
+        for tty in (False, True):
+            if tty:
+                Config().save(self.root)
+            with (
+                patch("sys.stdin.isatty", return_value=tty),
+                patch("builtins.input", side_effect=AssertionError),
+                patch("wechat2dot.setup_native.setup", return_value=0) as bind,
+            ):
+                self.assertEqual(main(["setup", "--no-service"]), 0)
+                bind.assert_awaited_once()
+
+    def test_observation_recheck_requires_valid_clock(self):
+        from wechat2dot.native import next_observation
+        from wechat2dot.sync.latency import measured
+        with closing(NativeStore(self.root / "state", clock=lambda: 100)) as store:
+            store.db.execute("INSERT INTO native_seen VALUES ('s',141,'v',100,100,'observing')")
+            self.assertAlmostEqual(next_observation(store, 2), 1.2)
+            measured(store, "s", 141, 141.8, 100, False, 42)
+            self.assertAlmostEqual(next_observation(store, 2), 0.35)
+            measured(store, "s", 141, 156, 100, False, 42)
+            self.assertAlmostEqual(next_observation(store, 2), 1.2)
+
     def test_config_paths_and_service_definitions(self):
         config = Config(bot_chat='本人 "机器人"', credentials="file")
         config.save(self.root)

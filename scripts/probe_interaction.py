@@ -11,12 +11,14 @@ import sqlite3
 import sys
 import time
 from uuid import uuid4
+from types import SimpleNamespace
 
 import platformdirs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wechat2dot.platform import check_private_path
 from wechat2dot.sync.latency import percentiles
+from wechat2dot.sync.route_clock import receipt
 from wechat2dot.sync.probes import PROBE_SOURCE, PROBE_TTL
 from wechat2dot.sync.store import digest
 
@@ -190,17 +192,17 @@ def enqueue(db, now):
         ):
             raise Unavailable(4)
         row = db.execute(
-            """SELECT r.created_at FROM notification_routes r JOIN binding b
+            """SELECT r.created_at,r.context_id FROM notification_routes r JOIN binding b
                             ON r.account=b.id AND r.peer=b.owner WHERE b.enabled=1 AND b.status='ready'
                             AND b.send_retry_at<=? AND r.context_token!=''""",
             (now,),
         ).fetchall()
-        if (
-            len(row) != 1
-            or not 0
-            <= now - row[0][0]
-            < _meta(db, "reply_window_seconds", 600) - PROBE_TTL
-        ):
+        if len(row) != 1:
+            raise Unavailable(4)
+        window = _meta(db, "reply_window_seconds", 600) - PROBE_TTL
+        route = dict(created_at=row[0][0], context_id=row[0][1])
+        store = SimpleNamespace(db=db, get=lambda key: _meta(db, key))
+        if receipt(store, route, now, math.nextafter(window, -math.inf)) is None:
             raise Unavailable(4)
         if (
             db.execute(

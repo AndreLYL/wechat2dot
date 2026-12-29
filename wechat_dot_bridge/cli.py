@@ -136,8 +136,11 @@ async def _run_runtime(store, server, weixin, events, media, monitor, typing):
 
     def received(message_ids):
         # Store invokes this only after atomically committing genuinely new
-        # messages. Registration is memory-only; the poll worker wakes I/O.
+        # messages. Dispatch eligible events, media and resumed sends before
+        # optional presence registration or post-commit hooks can delay them.
+        notify_from_thread("event", "media", "send")
         typing.received(message_ids)
+        notify_from_thread("typing")
         if previous_received is not None:
             previous_received(message_ids)
 
@@ -173,8 +176,6 @@ async def _run_runtime(store, server, weixin, events, media, monitor, typing):
                         # Long-poll completion needs no extra gap. Immediately
                         # empty responses still get a 100 ms minimum cycle.
                         delay = max(0, 0.1 - (anyio.current_time() - started))
-                        if weixin.poll_added:
-                            notify("media", "event", "typing")
                     else:
                         delay = min(30, max(1, delay * 2))
                 elif name == "send" and result:
@@ -245,9 +246,11 @@ def serve(store, hosts, lock_dir, state_dir, callback_proxy=None, callback_dns="
         store.recover_inflight()
         store.recover_work()
         events = Events(store, allowed_hosts=hosts, proxy=callback_proxy, dns=callback_dns)
-        typing = TypingIndicator(store)
-        server = MCPServer(store, events, typing=typing)
         weixin = WeixinWorker(store)
+        typing = TypingIndicator(store, client=weixin.client)
+        from wechat2dot.build_info import runtime_build
+        server = MCPServer(store, events, typing=typing, running_build=runtime_build(),
+                           connection_stats=weixin.client.connection_stats)
         from .media import configure_network
         configure_network(media_proxy, media_dns)
         media = MediaWorker(store)
@@ -289,6 +292,7 @@ def parser():
     latency = commands.add_parser("latency", help="Show redacted per-message timing stages and tool server durations")
     latency.add_argument("--limit",type=int,default=10)
     latency.add_argument("--message-id")
+    latency.add_argument("--summary", action="store_true", help="Aggregate timings by input type, without identifiers or timestamps")
     cancel = commands.add_parser("cancel-subscription", help="Cancel one subscription; stop service first")
     cancel.add_argument("subscription_id")
     retry = commands.add_parser("retry-send", help="Retry an explicitly failed reply; stop service first")
@@ -394,7 +398,7 @@ def main(argv=None):
                 from .operations import diagnostics, subscriptions, queue
                 from .timing import report
                 from .maintenance import storage_status
-                result = storage_status(store) if args.command == "storage" else report(store,args.limit,args.message_id) if args.command=="latency" else diagnostics(store) if args.command == "diagnose" else subscriptions(store) if args.command == "subscriptions" else queue(store) if args.command == "queue" else store.get_status()
+                result = storage_status(store) if args.command == "storage" else report(store, args.limit, args.message_id, summary=args.summary) if args.command=="latency" else diagnostics(store) if args.command == "diagnose" else subscriptions(store) if args.command == "subscriptions" else queue(store) if args.command == "queue" else store.get_status()
                 print(canonical(result))
         return 0
     except BlockingIOError:

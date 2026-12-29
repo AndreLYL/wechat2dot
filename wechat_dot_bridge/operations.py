@@ -28,13 +28,13 @@ def diagnostics(store, threshold=300):
         scope = (binding['id'], binding['owner']) if binding else ('', '')
         for row in store.db.execute("""SELECT m.id,m.created_at,
             (w.read_at IS NOT NULL OR EXISTS(SELECT 1 FROM tool_calls t WHERE t.message_id=m.id AND t.name='read_weixin_message' AND t.outcome='ok')) AS was_read
-            FROM messages m JOIN message_work w ON w.message_id=m.id WHERE w.state!='completed' AND m.created_at<?
+            FROM message_work w CROSS JOIN messages m ON m.id=w.message_id WHERE w.state!='completed' AND m.created_at<?
             AND m.account=? AND m.peer=?
             AND NOT (w.state='active' AND COALESCE(w.lease_until,0)>?)
             ORDER BY m.rowid DESC LIMIT 50""", (now-threshold,*scope,now)):
             issues.append(dict(message_id=row['id'],code='processing_stalled' if row['was_read'] else 'message_unread',age_seconds=int(now-row['created_at'])))
         for row in store.db.execute("""SELECT r.message_id,r.status,r.error,r.last_rejection FROM replies r
-            JOIN messages m ON m.id=r.message_id WHERE r.is_notice=0
+            CROSS JOIN messages m ON m.id=r.message_id WHERE r.is_notice=0
             AND r.status IN ('failed','uncertain','context_required','auth_required')
             AND m.account=? AND m.peer=? ORDER BY r.rowid DESC LIMIT 50""", scope):
             issues.append(dict(message_id=row['message_id'],code='reply_'+row['status'],error=row['error'],

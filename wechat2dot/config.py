@@ -50,6 +50,7 @@ class Config:
     inbound_file_mib: int = DEFAULT_INBOUND_FILE_MIB
     backlog_policy: str = "replay"
 
+    instant_first_push: bool = False
     typing: bool = True
     inline_images: bool = False
     stream_blocks: bool = False
@@ -92,6 +93,7 @@ class Config:
             for v in (
                 self.auto_ping,
                 self.caffeinate,
+                self.instant_first_push,
                 self.typing,
                 self.inline_images,
                 self.stream_blocks,
@@ -107,6 +109,7 @@ class Config:
                 "retention",
                 "auto_ping",
                 "caffeinate",
+                "instant_first_push",
                 "inbound_file_mib",
                 "typing",
                 "inline_images",
@@ -128,6 +131,7 @@ class Config:
             del settings["backlog_policy"]
         defaults = Config()
         for option in (
+            "instant_first_push",
             "typing",
             "inline_images",
             "stream_blocks",
