@@ -16,7 +16,7 @@ You need a computer or server that stays online, a personal WeChat account that 
 
 **Run only one receiver per WeChat binding.** Native mode uses an undocumented ChatGPT interface. The interface or terms of use may change. Device authorization grants access beyond the selected room. Desktop installations use the system keyring by default and keep queued messages and attachments in a private local directory. Docker uses a private volume.
 
-Both modes can run on a server without a personal computer. Use [native Docker](DOCKER.md) for primary-room sync or [private Tunnel Docker](DOCKER_OFFICIAL.md) for MCP Events. In the local 2.0.0a5 candidate, use `setup --mode native` to bind the primary room or `setup --mode official` to see Tunnel instructions. Send `/w2d-speed` on its own to test WeChat and the bridge, then time a separate DOT question. See [native timing](NATIVE.md#latency) or [Tunnel timing](CONNECT_DOT.md#latency). Public installers below still target a4.
+Both modes can run on a server without a personal computer. Use [native Docker](DOCKER.md) for primary-room sync or [private Tunnel Docker](DOCKER_OFFICIAL.md) for MCP Events. In the local 2.0.0a6 candidate, use `setup --mode native` to bind the primary room or `setup --mode official` to see Tunnel instructions. Send `/w2d-speed` on its own to test WeChat and the bridge, then time a separate DOT question. See [native timing](NATIVE.md#latency) or [Tunnel timing](CONNECT_DOT.md#latency). Public installers below still target a4.
 
 ## Install native mode
 

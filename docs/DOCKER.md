@@ -17,7 +17,7 @@ docker compose exec bridge /app/.venv/bin/wechat2dot status --json
 docker compose logs --tail 50 bridge
 ```
 
-使用本地 a5 候选版时，先从源码构建。运行 `docker compose exec bridge /app/.venv/bin/wechat2dot status --recent 30 --json` 查看在线代码指纹、回环与回复阶段耗时。使用 MCP Events 的用户请按[私人 Tunnel 容器](DOCKER_OFFICIAL.md)部署。
+使用本地 a6 候选版时，先从源码构建。运行 `docker compose exec bridge /app/.venv/bin/wechat2dot status --recent 30 --json` 查看在线代码指纹、回环与回复阶段耗时。使用 MCP Events 的用户请按[私人 Tunnel 容器](DOCKER_OFFICIAL.md)部署。
 
 更新前停止容器并备份整个私有卷，再重新构建和启动。`docker compose stop` 保留卷和状态。窗口过期时，在微信发 `/ping` 即可触发补发。已有 0.2 容器请先按[迁移说明](NATIVE.md)处理。同一绑定只能由一个常驻进程拉取。
 

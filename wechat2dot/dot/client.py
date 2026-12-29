@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import math
 import re
@@ -23,6 +24,10 @@ CLIENT_HEADERS = {
     "originator": "Codex Desktop",
     "OAI-Product-Sku": "CODEX",
 }
+
+
+class HeadSuperseded(Exception):
+    """The live head GET yielded to a more recent verified room event."""
 
 
 class DotError(Exception):
@@ -183,6 +188,28 @@ class DotClient:
         self.http, self.auth = http, auth
         self.max_upload_bytes = max_upload_bytes
         self.clock_samples = deque(maxlen=10)
+        self._head_get = None
+
+    def interrupt_head(self):
+        """Only interrupt the live GET. Login, token rotation and writes are independent."""
+        current = self._head_get
+        if current is not None and not current.done():
+            self._head_get = None
+            return current.cancel()
+        return False
+
+    async def _read_head(self, request):
+        # The room reader owns one serialized foreground read.
+        task = self._head_get = asyncio.create_task(request)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling() or self._head_get is task:
+                raise
+            raise HeadSuperseded() from None
+        finally:
+            if self._head_get is task:
+                self._head_get = None
 
     @property
     def clock_offset(self):
@@ -212,6 +239,7 @@ class DotClient:
         timeout=30,
         origin=BASE,
         retry_401=True,
+        live_head=False,
     ) -> Response:
         """One request, plus one retry after a definitive 401 with a refreshed token."""
 
@@ -229,7 +257,7 @@ class DotClient:
                 **CLIENT_HEADERS,
             }
             extra = {"upload": upload} if upload is not None else {}
-            resp = await self.http.request(
+            request = self.http.request(
                 method,
                 origin + path,
                 headers=headers,
@@ -238,6 +266,10 @@ class DotClient:
                 timeout=timeout,
                 **extra,
             )
+            if live_head and method == "GET":
+                resp = await self._read_head(request)
+            else:
+                resp = await request
             if origin == BASE:
                 self._sample_clock(resp, time.time())
             if resp.status != 401 or not retry_401:
@@ -275,7 +307,7 @@ class DotClient:
         return url
 
     async def messages(
-        self, room_id, limit=PAGE_LIMIT, before=None, account_id=None
+        self, room_id, limit=PAGE_LIMIT, before=None, account_id=None, *, live_head=False
     ) -> list[dict]:
         """Newest page, oldest first. `before` returns strictly older messages."""
         params = {"limit": str(limit)}
@@ -286,6 +318,7 @@ class DotClient:
             f"/messaging/rooms/{ident(room_id)}/messages",
             account_id=account_id,
             params=params,
+            live_head=live_head and before is None,
         )
         return oldest_first(self._items(resp, "GET messages"))
 

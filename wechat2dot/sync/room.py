@@ -9,6 +9,8 @@ from wechat_dot_bridge.message_format import split_text
 from wechat2dot.dot.client import (
     PAGE_LIMIT,
     AccountChanged,
+    DotClient,
+    HeadSuperseded,
     DotError,
     DotProtocolError,
     attachments_of,
@@ -111,6 +113,13 @@ class RoomReader:
         self._covered = set()
         self._retry_history = 0
         self._require_scan = False
+        self._priority = None
+
+    def prioritize(self, mid):
+        """Coalesce verified DOT add signals. Content still comes only from REST."""
+        if self._priority is None and isinstance(self.client, DotClient):
+            self.client.interrupt_head()
+        self._priority = mid
 
     async def close(self):
         if self._history is not None:
@@ -159,7 +168,7 @@ class RoomReader:
             required = pending | late
             fetched, pages, cursor = await self._pages(
                 b, baseline, head if live or not full else None,
-                set() if live else required,
+                set() if live else required, live=live,
             )
             # Never advance across a gap. A nonempty cursor here means the saved
             # anchor was actually present, even when a reconnect spans many pages.
@@ -194,9 +203,10 @@ class RoomReader:
                 )
             return len(fetched)
 
-    async def _page(self, b, before):
+    async def _page(self, b, before, limit=PAGE_LIMIT, *, interruptible=False):
+        options = {"live_head": True} if interruptible and isinstance(self.client, DotClient) else {}
         page = await self.client.messages(
-            b.room_id, PAGE_LIMIT, before=before, account_id=b.account_id,
+            b.room_id, limit, before=before, account_id=b.account_id, **options
         )
         for item in page:
             if not isinstance(item, dict):
@@ -215,12 +225,37 @@ class RoomReader:
                 raise DotProtocolError("unrecognized room content")
         return page
 
-    async def _pages(self, b, baseline, head, required, *, before=None, exclude=()):
+    async def _first_page(self, b, head):
+        if self._priority is None:
+            try:
+                return await self._page(b, None, interruptible=True), False
+            except HeadSuperseded:
+                pass
+        target, self._priority = self._priority, None
+        started = time.monotonic()
+        page = await self._page(b, None, limit=4)
+        hit = any(item["id"] == head for item in page) and any(
+            item["id"] == target and not item.get("deleted_at")
+            and sender_of(item) in b.dot_members for item in page
+        )
+        self._metrics("priority", started, 1, state="hit" if hit else "fallback")
+        if hit:
+            return page, True
+        # One uninterruptible fallback makes forward progress even in a burst.
+        return await self._page(b, None), False
+
+    async def _pages(self, b, baseline, head, required, *, before=None, exclude=(), live=False):
         fetched = {}
         pages = 0
         link_time = None
         while True:
-            page = await self._page(b, before)
+            if live and before is None and baseline is not None and head:
+                page, priority = await self._first_page(b, head)
+                if priority:
+                    # A short snapshot never proves absence outside its range.
+                    return {item["id"]: item for item in page}, 1, page[0]["id"]
+            else:
+                page = await self._page(b, before)
             pages += 1
             if not page:
                 break

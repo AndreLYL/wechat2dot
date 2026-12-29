@@ -222,6 +222,8 @@ async def service_loop(root, config, s, stack):
             if isinstance(mid, str) and 0 < len(mid) <= 256:
                 if len(s.room_signals) >= 128:
                     s.room_signals.pop(next(iter(s.room_signals)))
+                if mid not in s.room_signals and checked_room and not s.get("protocol_stop"):
+                    reader.prioritize(mid)
                 s.room_signals.setdefault(mid, s.clock())
             presence.stop(mid)
         elif kind == "calpico-message-task-associated" or (
