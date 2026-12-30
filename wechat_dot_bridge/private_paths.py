@@ -27,11 +27,24 @@ def _private_directory(path):
 def _private_database_file(directory):
     path = directory / "bridge.sqlite3"
     try:
-        fd = safe_open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        # On POSIX closing any extra descriptor for this inode drops the
+        # process's SQLite locks, including locks held by other connections.
+        # Only open a descriptor when creating the file. Existing files get
+        # the same owner, mode, link count and type checks via lstat.
+        flags = os.O_RDWR | os.O_CREAT
+        if os.name == "posix":
+            flags |= os.O_EXCL
         try:
-            check_private_fd(fd)
-        finally:
-            os.close(fd)
+            fd = safe_open(path, flags, 0o600)
+        except FileExistsError:
+            if os.name != "posix":
+                raise
+            check_private_path(path)
+        else:
+            try:
+                check_private_fd(fd)
+            finally:
+                os.close(fd)
         for suffix in ("-wal", "-shm", "-journal"):
             auxiliary = Path(str(path) + suffix)
             if auxiliary.exists() or auxiliary.is_symlink():

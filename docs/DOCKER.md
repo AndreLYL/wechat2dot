@@ -1,5 +1,7 @@
 # 用 Docker 常驻原生桥
 
+[本人云服务器部署](NATIVE_CLOUD.md)说明如何使用原有 DOT 主对话、区分会话窗口与服务健康、避免双开以及安全切换。原生模式不需要 MCP Events 或 Tunnel。
+
 需要 Docker Engine 或 Docker Desktop 的 Linux 容器。从 2.0 源码仓库目录执行。三个命令共用名为 `wechat2dot` 的卷，持有同一份登录凭据、绑定和队列。
 
 ```sh
