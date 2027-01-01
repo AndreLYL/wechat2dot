@@ -77,7 +77,8 @@ def inspect(directory):
         source_names = package.getnames()
         prefix = f'wechat2dot-{version}/'
         source_paths = [root / name for name in ('pyproject.toml', 'uv.lock', 'README.md', 'CHANGELOG.md',
-                                                 'LICENSE', 'NOTICE.txt', 'MANIFEST.in', 'Dockerfile', 'compose.yaml', 'compose.official.yaml', 'install.sh', 'install.ps1')]
+                                                 'LICENSE', 'NOTICE.txt', 'MANIFEST.in', 'Dockerfile', 'compose.yaml', 'compose.native-cloud.yaml',
+                                                 'compose.official.yaml', 'install.sh', 'install.ps1')]
         source_paths += list((root / 'docs').glob('*.md')) + list((root / 'licenses').glob('*.txt'))
         for folder in ('wechat2dot', 'wechat_dot_bridge', 'tests', 'prototype_tests', 'scripts'):
             source_paths += [p for p in (root / folder).rglob('*') if p.is_file()
