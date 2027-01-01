@@ -8,9 +8,9 @@ Join us to discuss wechat2dot setup and troubleshooting, personal agents, MCP in
 
 ## 微信扫码加入 / Join via WeChat
 
-**请在 2026 年 12 月 31 日前用微信扫码。** 这是可选的交流群邀请。绑定个人微信时，请扫描安装向导显示的专属二维码。
+**请在 2027 年 1 月 8 日前用微信扫码。** 这是可选的交流群邀请。绑定个人微信时，请扫描安装向导显示的专属二维码。
 
-**Scan with WeChat before December 31, 2026.** Joining the group is optional. To connect your own account, scan the private QR code in the setup wizard.
+**Scan with WeChat before January 8, 2027.** Joining the group is optional. To connect your own account, scan the private QR code in the setup wizard.
 
 <img src="assets/wechat-group.png" alt="AI Native 交流群邀请二维码 / AI Native WeChat group invitation QR code" width="320">
 
