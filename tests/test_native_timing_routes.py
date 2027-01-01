@@ -11,6 +11,7 @@ from wechat2dot.config import Config
 from wechat2dot.dot.client import Binding
 from wechat2dot.dot.http import Response
 from wechat2dot.native import next_observation
+from wechat2dot.platform import private_directory
 from wechat2dot.sync import latency
 from wechat2dot.sync.incoming import Incoming
 from wechat2dot.sync.room import RoomReader
@@ -26,7 +27,9 @@ class NativeTimingRoutes(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # Windows temporary directories inherit ACLs. Create the application
+        # home with the same owner-only permissions as a real installation.
+        self.root = private_directory(Path(tmp.name).resolve() / "native")
         self.now = BASE
         self.s = NativeStore(self.root / "state", clock=lambda: self.now)
         self.addCleanup(self.s.close)
