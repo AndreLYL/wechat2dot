@@ -13,19 +13,30 @@
 3. 从已有服务正式迁移时，先核对待发、未知结果和待办，记录构建版本，停旧服务及自动拉起机制，安全备份原数据。旧版 Tunnel 还应停用对应订阅。新安装建立新起点，不自动继承旧队列。不要在两台机器同时使用同一组可刷新的登录凭据。
 4. 主机上使用本地磁盘的私有 Docker 卷，保留 SQLite 锁语义。不要使用 NFS、多人共享目录或公开挂载。确认微信和 OpenAI 服务在部署地受到支持、且能直接连通。遇到登录限制请使用正常授权流程。
 
+## 预构建包
+
+在服务器运行 `uname -m`，从 [v2.0.0a7 发布页](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a7) 下载对应的 ZIP 和 `SHA256SUMS`。选择与处理器匹配的文件。
+
+| 服务器输出 | 部署包 |
+| --- | --- |
+| `x86_64` | `WeChat2Dot-2.0.0a7-linux-amd64.zip` |
+| `aarch64` 或 `arm64` | `WeChat2Dot-2.0.0a7-linux-arm64.zip` |
+
+把两个文件放入空目录，运行 `sha256sum -c --ignore-missing SHA256SUMS`，确认所选 ZIP 通过校验。解压到单独目录，按包内 `README.md` 加载镜像并登录。两个包均含镜像、固定架构的 Compose 文件和校验清单。镜像可以离线导入，登录和收发需要联网。
+
 ## 源码版
 
 原有 [Docker 启动流程](DOCKER.md)继续可用。已有实例请沿用原卷和原项目名，避免意外建立空绑定。首次测试可选用本目录上级的独立 Compose 文件，使用单独的项目卷和状态文件探针。以下命令在仓库根目录执行，Linux ARM64 把第一行改为 arm64。
 
 ```sh
 export NATIVE_ARCH=amd64
-docker build --platform "linux/$NATIVE_ARCH" -t "wechat2dot-native:cloud1-$NATIVE_ARCH" .
+docker build --platform "linux/$NATIVE_ARCH" -t "wechat2dot-native:2.0.0a7-$NATIVE_ARCH" .
 docker compose -f compose.native-cloud.yaml run --rm bridge setup --mode native --no-browser --file-credentials
 docker compose -f compose.native-cloud.yaml up -d
 docker compose -f compose.native-cloud.yaml exec -T bridge /app/.venv/bin/wechat2dot status --json
 ```
 
-**注意**　有预构建包时，只用压缩包内的 compose.yaml 与说明。切勿把两套命令混用。第一次配置在本人终端扫码、确认设备码并选择 DOT，勿把二维码、验证码、设备码或授权链接发给其他人。登录和授权范围需本人核对。设备码授权可能超过一个主房间的权限。标准镜像适合文本，额外音频编解码依赖未在本轮验收。
+**注意**　使用预构建包时，只用压缩包内的 compose.yaml 与说明。切勿把两套命令混用。第一次配置在本人终端扫码、确认设备码并选择 DOT，勿把二维码、验证码、设备码或授权链接发给其他人。登录和授权范围需本人核对。设备码授权可能超过一个主房间的权限。标准镜像适合文本，额外音频编解码依赖未在本轮验收。
 
 ## 验收与维护
 

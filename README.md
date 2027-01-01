@@ -16,13 +16,13 @@
 
 **同一个微信绑定只能运行一个收信服务。** 原生模式使用非公开的 ChatGPT 接口，接口或使用条款可能变化。设备码登录授予的权限超出所选主对话的范围。桌面端默认将凭据保存在系统钥匙串，待发消息和附件保存在本机私有目录。Docker 使用私有卷。
 
-**没有常开电脑时**，两种模式都可在服务器运行。需要继续同一段对话可以用[原生 Docker](docs/DOCKER.md)。已有 MCP Events 订阅时，按[私人 Tunnel 部署](docs/DOCKER_OFFICIAL.md)保留原模式。选择服务器本身不会启用 Tunnel。
+**没有常开电脑时**，两种模式都可在服务器运行。需要继续同一段对话可以用[原生云端 Docker 包](docs/NATIVE_CLOUD.md)，直接同步已有 DOT 主对话，无需配置模型 API 密钥。已有 MCP Events 订阅时，按[私人 Tunnel 部署](docs/DOCKER_OFFICIAL.md)保留原模式。选择服务器本身不会启用 Tunnel。
 
-本地候选版 `2.0.0a6` 首次交互安装会让你选择接入方式。也可以使用 `wechat2dot setup --mode native` 或 `wechat2dot setup --mode official`，后者显示接入步骤并保留原绑定。测速时先单独发 `/w2d-speed`，再发普通短问题，分别核对[原生模式](docs/NATIVE.md#latency)或[Tunnel](docs/CONNECT_DOT.md#latency)的耗时。下方公开安装命令仍指向 a4。
+首次交互安装会让你选择接入方式。也可以使用 `wechat2dot setup --mode native` 或 `wechat2dot setup --mode official`，后者显示接入步骤并保留原绑定。测速时先单独发 `/w2d-speed`，再发普通短问题，分别核对[原生模式](docs/NATIVE.md#latency)或[Tunnel](docs/CONNECT_DOT.md#latency)的耗时。
 
 ## 安装原生模式
 
-下面的命令会在需要时安装 uv，从 GitHub Releases 下载 [2.0.0a4 预发布版](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4)，然后启动配置向导。
+下面的命令会在需要时安装 uv，从 GitHub Releases 下载 [2.0.0a7 预发布版](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a7)，然后启动配置向导。
 
 **macOS / Linux**
 

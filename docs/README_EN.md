@@ -16,11 +16,11 @@ You need a computer or server that stays online, a personal WeChat account that 
 
 **Run only one receiver per WeChat binding.** Native mode uses an undocumented ChatGPT interface. The interface or terms of use may change. Device authorization grants access beyond the selected room. Desktop installations use the system keyring by default and keep queued messages and attachments in a private local directory. Docker uses a private volume.
 
-Both modes can run on a server without a personal computer. Use [native Docker](DOCKER.md) for primary-room sync or [private Tunnel Docker](DOCKER_OFFICIAL.md) for MCP Events. In the local 2.0.0a6 candidate, use `setup --mode native` to bind the primary room or `setup --mode official` to see Tunnel instructions. Send `/w2d-speed` on its own to test WeChat and the bridge, then time a separate DOT question. See [native timing](NATIVE.md#latency) or [Tunnel timing](CONNECT_DOT.md#latency). Public installers below still target a4.
+Both modes can run on a server without a personal computer. Use [native Docker on your server](NATIVE_CLOUD.md) for primary-room sync or [private Tunnel Docker](DOCKER_OFFICIAL.md) for MCP Events. Use `setup --mode native` to bind the primary room or `setup --mode official` to see Tunnel instructions. Send `/w2d-speed` on its own to test WeChat and the bridge, then time a separate DOT question. See [native timing](NATIVE.md#latency) or [Tunnel timing](CONNECT_DOT.md#latency).
 
 ## Install native mode
 
-These commands install uv if needed, download the [2.0.0a4 prerelease](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4) from GitHub Releases and start the setup wizard.
+These commands install uv if needed, download the [2.0.0a7 prerelease](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a7) from GitHub Releases and start the setup wizard.
 
 **macOS / Linux**
 

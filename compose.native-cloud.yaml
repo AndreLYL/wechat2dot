@@ -2,7 +2,7 @@
 name: wechat2dot-native-private
 services:
   bridge:
-    image: wechat2dot-native:cloud1-${NATIVE_ARCH:-amd64}
+    image: wechat2dot-native:2.0.0a7-${NATIVE_ARCH:-amd64}
     platform: linux/${NATIVE_ARCH:-amd64}
     pull_policy: never
     init: true

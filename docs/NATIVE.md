@@ -18,7 +18,7 @@ DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现�
 
 ## 发送确认、耗时和推送额度（开发版）
 
-a6 首次交互安装可选择原生模式或查看私人 Tunnel 指引。脚本部署可显式指定 `setup --mode native`。已有安装和无交互模式不增加提问。私人 Tunnel 的服务器部署和测速分别见 [Docker](DOCKER_OFFICIAL.md) 和[分段耗时](CONNECT_DOT.md#latency)。
+首次交互安装可选择原生模式或查看私人 Tunnel 指引。脚本部署可显式指定 `setup --mode native`。已有安装和无交互模式不增加提问。私人 Tunnel 的服务器部署和测速分别见 [Docker](DOCKER_OFFICIAL.md) 和[分段耗时](CONNECT_DOT.md#latency)。
 
 在本人微信单独发 `/w2d-speed` 测微信与桥接回环。等收到回复，再发「只回复 测试37」，从手机发送计到手机显示正文。每轮换一个标记，逐条记录失败与超时。不要把回环、输入状态、进度通知或服务端受理时间当成完整答案到达时间。
 
@@ -110,6 +110,6 @@ wechat2dot status --recent 30 --json
 
 ## 分发和真机验收
 
-当前公开预发布版为 `2.0.0a4`，`2.0.0a6` 为本地测试候选版。安装脚本和 Homebrew 从 GitHub Release 下载。从源码可以构建 wheel、源码包及 Docker 镜像。发布工作流使用已存在的对应标签，构建、测试并分别发布至 PyPI、GHCR、GitHub Release 和 Homebrew tap。PyPI 需要账号配置 trusted publishing 并在仓库变量中开启 `PUBLISH_PYPI=true`。Homebrew 可由发布者将同一份校验过的 formula 推送至 tap，也可配置专用写入凭据。可直接使用安装脚本，或从 [a4 发布页](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a4) 获取 wheel、源码包和 Homebrew formula。
+当前预发布版为 `2.0.0a7`，安装脚本从 GitHub Release 下载。云服务器用户可使用[原生 Docker 部署包](NATIVE_CLOUD.md)。从源码可以构建 wheel、源码包及 Docker 镜像。发布工作流使用已存在的对应标签，构建、测试并分别发布至 PyPI、GHCR、GitHub Release 和 Homebrew tap。PyPI 需要账号配置 trusted publishing 并在仓库变量中开启 `PUBLISH_PYPI=true`。Homebrew 可由发布者将同一份校验过的 formula 推送至 tap，也可配置专用写入凭据。可直接使用安装脚本，或从 [a7 发布页](https://github.com/AndreLYL/wechat2dot/releases/tag/v2.0.0a7) 获取 wheel、源码包和 Homebrew formula。
 
 本地证据见[候选版验收记录](NATIVE_VALIDATION.md)。上线验收还需记录两端可见的实际结果，尤其是 30 小时自动保活、关闭保活 26 小时后的补发、进程在发送期间退出、重启登录、10 分钟断网、首次安装计时，以及 7 天连续运行中每条消息的去向。接口受理与手机实际出现分别记录。
